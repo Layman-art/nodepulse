@@ -1,6 +1,6 @@
 [project]
 name = "rigdeck"
-version = "0.1.0"
+version = "0.1.1"
 description = "Agentless SSH compute fleet: pool CPU/GPU across your own machines and rented boxes, with a hard-core telemetry deck."
 readme = "README.md"
 license = { text = "MIT" }
@@ -15,6 +15,9 @@ dependencies = [
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.2"]
+app = [
+    "pywebview>=5",
+]
 
 [project.scripts]
 rigdeck = "rigdeck.cli:main"

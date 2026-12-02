@@ -473,6 +473,12 @@ def cmd_serve(a, inv: Inventory):
     uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
 
 
+def cmd_app(a, inv):
+    from rigdeck.desktop import run_app
+
+    return run_app(a.port, a.interval)
+
+
 def cmd_mcp(a, inv):
     from rigdeck.mcp_server import main as mcp_main
 
@@ -576,6 +582,11 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--demo", action="store_true", help="synthetic nodes, for previewing the deck")
     sv.add_argument("--open", action="store_true", help="open the browser")
     sv.set_defaults(fn=cmd_serve)
+
+    ap = sub.add_parser("app", help="open the deck in a native Mac window (starts the server if needed)")
+    ap.add_argument("--port", type=int, default=7310)
+    ap.add_argument("--interval", type=float, default=1.0)
+    ap.set_defaults(fn=cmd_app)
 
     sub.add_parser("mcp", help="run as an MCP server (stdio) so Claude can drive the fleet").set_defaults(
         fn=cmd_mcp

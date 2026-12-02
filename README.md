@@ -35,13 +35,27 @@
 
 需要 Python ≥ 3.11（推荐用 [uv](https://docs.astral.sh/uv/)）。
 
+### Mac 应用（推荐）
+
 ```bash
-git clone https://github.com/<you>/rigdeck.git && cd rigdeck
-uv sync                 # 或: python -m venv .venv && .venv/bin/pip install -e .
-uv run rigdeck init     # 建 ~/.rigdeck、生成专用 ed25519 密钥
+git clone https://github.com/Layman-art/rigdeck.git && cd rigdeck
+./scripts/install-macos-app.sh
 ```
 
-> 可以把 `.venv/bin` 加进 PATH，或 `alias rigdeck="uv run --project ~/Documents/rigdeck rigdeck"`。
+装好后：
+
+- **应用程序里多一个 rigdeck**（启动台 / Spotlight 搜 `rigdeck`）。双击打开就是仪表盘窗口，关掉窗口或 ⌘Q 即退出；节点上正在跑的任务不受影响。
+- 终端里多一个 `rigdeck` 命令（`~/.local/bin/rigdeck`），`rigdeck init` 生成专用密钥。
+- `git pull` 之后重新跑一次脚本即可更新。脚本做的事写在它的开头注释里：`uv tool install` 本仓库，再生成 `rigdeck.app`（Info.plist、图标、一个几行的 C 启动器 `scripts/launcher.c`，本地 ad-hoc 签名，因为 macOS 不允许把 shell 脚本直接当作应用的主程序）。
+- 需要 [uv](https://docs.astral.sh/uv/) 和 Xcode Command Line Tools（`xcode-select --install`）。
+
+### 只用命令行 / 开发
+
+```bash
+uv sync --extra app --extra mcp
+uv run rigdeck init     # 建 ~/.rigdeck、生成专用 ed25519 密钥
+uv run rigdeck app      # 原生窗口；或 rigdeck serve --open 用浏览器
+```
 
 ## 快速上手
 
@@ -135,6 +149,7 @@ Mac (controller)
 | `bootstrap.py` | 密钥生成与安装（含 Windows 管理员密钥 ACL） |
 | `providers.py` | 算力类型注册表与插件入口 |
 | `server.py` / `web/` | 仪表盘与 HTTP API |
+| `desktop.py` | 原生窗口（`rigdeck app` / rigdeck.app） |
 | `mcp_server.py` | MCP 工具 |
 
 ## 开发

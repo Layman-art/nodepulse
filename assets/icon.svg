@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0e1d31"/>
+      <stop offset="1" stop-color="#04070e"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.47" r="0.5">
+      <stop offset="0" stop-color="#3a8bf2" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#3a8bf2" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="10" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <!-- macOS icon grid: 824px body inside a 1024 canvas -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#halo)"/>
+  <!-- chamfered bay frame -->
+  <path d="M232 196 H828 V728 L756 800 H196 V268 Z" fill="none" stroke="#7fd3ff" stroke-opacity="0.55" stroke-width="10"/>
+  <path d="M772 196 H828 V252" fill="none" stroke="#7fd3ff" stroke-width="14" filter="url(#glow)"/>
+  <path d="M196 744 V800 H252" fill="none" stroke="#7fd3ff" stroke-width="14" filter="url(#glow)"/>
+  <!-- GPU ring gauge: 270° track, 78 % value; VRAM inner ring 58 % -->
+  <g transform="rotate(135 512 486)" fill="none">
+    <circle cx="512" cy="486" r="218" stroke="#1f3754" stroke-width="46" stroke-dasharray="1027.3 2000"/>
+    <circle cx="512" cy="486" r="218" stroke="#e0ae3c" stroke-width="46" stroke-dasharray="801.3 2000" filter="url(#glow)"/>
+    <circle cx="512" cy="486" r="160" stroke="#16263c" stroke-width="26" stroke-dasharray="754 2000"/>
+    <circle cx="512" cy="486" r="160" stroke="#3a8bf2" stroke-width="26" stroke-dasharray="437.3 2000" filter="url(#glow)"/>
+  </g>
+  <!-- scope trace through the centre -->
+  <polyline points="380,520 430,520 462,440 500,560 540,410 576,520 644,520" fill="none" stroke="#7fd3ff"
+            stroke-width="18" stroke-linejoin="round" stroke-linecap="round" filter="url(#glow)"/>
+</svg>
