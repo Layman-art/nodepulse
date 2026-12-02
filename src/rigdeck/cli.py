@@ -1,0 +1,604 @@
+"""rigdeck command line. Every listing command takes --json (stable, for scripts and Claude)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import json
+import os
+import shlex
+import sys
+import time
+
+from rigdeck import __version__, paths, probes
+from rigdeck.inventory import Inventory, Node
+from rigdeck.transport import AuthError, Pool, TransportError
+
+# ───────────────────────────────────────────────────────────── output helpers
+_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _COLOR else text
+
+
+def dim(t):
+    return c(t, "2")
+
+
+def ok(t):
+    return c(t, "32")
+
+
+def warn(t):
+    return c(t, "33")
+
+
+def bad(t):
+    return c(t, "31")
+
+
+def acc(t):
+    return c(t, "36")
+
+
+def human_bytes(n: float | None) -> str:
+    if n is None:
+        return "-"
+    for unit in ("B", "K", "M", "G", "T"):
+        if abs(n) < 1024 or unit == "T":
+            return f"{n:.1f}{unit}" if unit not in ("B",) else f"{int(n)}B"
+        n /= 1024
+    return "-"
+
+
+def bar(pct: float | None, width: int = 10) -> str:
+    if pct is None:
+        return dim("·" * width)
+    filled = int(round(pct / 100 * width))
+    color = "32" if pct < 60 else "33" if pct < 85 else "31"
+    return c("█" * filled, color) + dim("░" * (width - filled))
+
+
+def emit_json(obj) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
+
+
+def table(rows: list[list[str]], header: list[str]) -> None:
+    import re
+
+    strip = re.compile(r"\033\[[0-9;]*m")
+    widths = [max(len(strip.sub("", str(r[i]))) for r in [header, *rows]) for i in range(len(header))]
+    print("  ".join(dim(h.ljust(w)) for h, w in zip(header, widths, strict=True)))
+    for r in rows:
+        print(
+            "  ".join(str(v) + " " * (w - len(strip.sub("", str(v)))) for v, w in zip(r, widths, strict=True))
+        )
+
+
+def ask_password(target: str) -> str | None:
+    if not sys.stdin.isatty():
+        return None
+    return getpass.getpass(f"  password for {target} (used once to install the key, never stored): ") or None
+
+
+# ───────────────────────────────────────────────────────────── commands
+async def cmd_init(a, inv: Inventory):
+    from rigdeck.bootstrap import ensure_key
+
+    pub, created = ensure_key()
+    if not inv.path.exists():
+        inv.save()
+    print(f"{ok('●')} home        {paths.home()}")
+    print(f"{ok('●')} inventory   {inv.path}  ({len(inv.nodes)} nodes)")
+    print(f"{ok('●')} ssh key     {paths.private_key()}  {'(new)' if created else '(existing)'}")
+    print(f"\n  public key — paste into cloud consoles / authorized_keys if needed:\n  {acc(pub)}\n")
+    print(f"  next: {acc('rigdeck node add desk --host 192.168.1.20 --user you')}")
+
+
+async def cmd_key_show(a, inv):
+    from rigdeck.bootstrap import ensure_key
+
+    pub, _ = ensure_key()
+    if a.json:
+        emit_json({"public_key": pub, "private_key_path": str(paths.private_key())})
+    else:
+        print(pub)
+
+
+async def _describe(pool, inv, name, bootstrap: bool):
+    from rigdeck.bootstrap import bootstrap as do_bootstrap
+    from rigdeck.bootstrap import connect_and_describe
+
+    if bootstrap:
+        return await do_bootstrap(pool, inv, name, ask_password)
+    return await connect_and_describe(pool, inv, name)
+
+
+def _print_desc(info: dict):
+    f = info["facts"]
+    print(
+        f"{ok('●')} {acc(info['node'])}  {f.get('hostname', '?')}  ·  {f.get('os', info['os'])}  ·  rtt {info['rtt_ms']:.1f} ms"
+    )
+    print(f"    cpu  {f.get('cpu', '?')}  ({f.get('threads', '?')} threads)")
+    print(f"    mem  {human_bytes(f.get('mem_total'))}")
+    for g in f.get("gpus", []):
+        print(f"    gpu{g['index']} {g['name']}  {human_bytes(g['mem_total'])}  driver {g.get('driver', '')}")
+    if f.get("agpu_cores"):
+        print(f"    gpu  Apple GPU {f['agpu_cores']}-core (unified memory)")
+    if f.get("wsl"):
+        print(f"    {dim('running inside WSL2')}")
+    if "key" in info:
+        print(f"    key  {info['key']}")
+
+
+async def cmd_node_add(a, inv: Inventory):
+    if a.name in inv.nodes and not a.force:
+        raise SystemExit(f"node '{a.name}' exists (use --force to overwrite)")
+    node = Node(name=a.name, host=a.host, port=a.port, user=a.user or "", jump=a.jump or "", tags=a.tag or [],
+                env_setup=a.env_setup or "", workdir=a.workdir or "", note=a.note or "")  # fmt: skip
+    inv.add(node)
+    if not a.json:
+        print(f"{ok('+')} added {acc(a.name)} → {node.address}   ({inv.path})")
+    if a.no_connect:
+        if a.json:
+            emit_json({"node": a.name, "added": True, "connected": False})
+        return
+    pool = Pool(inv)
+    try:
+        info = await _describe(pool, inv, a.name, bootstrap=True)
+        if a.json:
+            emit_json(info)
+        else:
+            _print_desc(info)
+    except TransportError as e:
+        if a.json:
+            emit_json({"node": a.name, "added": True, "connected": False, "error": str(e)})
+        else:
+            print(f"{warn('!')} saved, but not reachable yet: {e}")
+        return 2
+    finally:
+        await pool.close_all()
+
+
+async def cmd_node_bootstrap(a, inv):
+    pool = Pool(inv)
+    try:
+        info = await _describe(pool, inv, a.name, bootstrap=True)
+        emit_json(info) if a.json else _print_desc(info)
+    finally:
+        await pool.close_all()
+
+
+async def cmd_node_test(a, inv):
+    pool = Pool(inv)
+    names = [a.name] if a.name else [n.name for n in inv.enabled()]
+
+    async def one(name):
+        try:
+            return await asyncio.wait_for(_describe(pool, inv, name, bootstrap=False), 45)
+        except (TransportError, TimeoutError) as e:
+            return {"node": name, "error": str(e) or "timeout"}
+
+    try:
+        results = await asyncio.gather(*(one(n) for n in names))
+    finally:
+        await pool.close_all()
+    if a.json:
+        emit_json(results)
+        return
+    for r in results:
+        if "error" in r:
+            print(f"{bad('●')} {acc(r['node'])}  {r['error']}")
+        else:
+            _print_desc(r)
+    return 0 if all("error" not in r for r in results) else 2
+
+
+async def cmd_node_ls(a, inv: Inventory):
+    if a.json:
+        emit_json([{"name": n.name, **n.to_toml(), "address": n.address} for n in inv.nodes.values()])
+        return
+    rows = [[acc(n.name), n.kind, n.address, n.os or dim("?"), ",".join(n.tags), "" if n.enabled else warn("disabled")]
+            for n in inv.nodes.values()]  # fmt: skip
+    table(rows, ["NODE", "KIND", "ADDRESS", "OS", "TAGS", ""])
+
+
+async def cmd_node_rm(a, inv: Inventory):
+    inv.remove(a.name)
+    print(f"{ok('-')} removed {a.name}")
+
+
+async def cmd_node_set(a, inv: Inventory):
+    node = inv.get(a.name)
+    for kv in a.pairs:
+        k, _, v = kv.partition("=")
+        if k not in Node.__dataclass_fields__ or k == "name":
+            raise SystemExit(
+                f"unknown field '{k}'. fields: {', '.join(f for f in Node.__dataclass_fields__ if f != 'name')}"
+            )
+        cur = getattr(node, k)
+        if isinstance(cur, bool):
+            val = v.lower() in ("1", "true", "yes", "on")
+        elif isinstance(cur, int):
+            val = int(v)
+        elif isinstance(cur, list):
+            val = [x for x in v.split(",") if x]
+        else:
+            val = v
+        setattr(node, k, val)
+    inv.save()
+    print(f"{ok('●')} {a.name}: " + ", ".join(a.pairs))
+
+
+async def sample_once(pool: Pool, inv: Inventory, name: str, timeout: float = 25) -> dict:
+    """Connect, run the probe until a complete frame with CPU numbers arrives, disconnect."""
+    from rigdeck.fleet import ensure_os, gather_facts
+
+    t = pool.transport(name)
+    os_name = await ensure_os(t, inv)
+    facts = await gather_facts(t, os_name)
+    mc, fa = (
+        probes.MetricsComputer(os_name, agpu_name=f"{facts.get('cpu', 'Apple')} GPU"),
+        probes.FrameAssembler(),
+    )
+    stream = await t.stream(probes.probe_command(os_name, 0.5), label=f"probe:{os_name} (one-shot)")
+    snap = None
+    try:
+        async with asyncio.timeout(timeout):
+            async for line in stream:
+                fr = fa.feed(line)
+                if fr is not None:
+                    snap = mc.compute(fr, time.monotonic())
+                    if snap.get("cpu") is not None:
+                        break
+    finally:
+        await stream.close()
+    rtt = (await t.run("echo rigdeck", quiet=True)).ms
+    return {"node": name, "os": os_name, "facts": facts, "metrics": snap, "rtt_ms": round(rtt, 2)}
+
+
+async def cmd_status(a, inv: Inventory):
+    pool = Pool(inv)
+    names = [a.node] if a.node else [n.name for n in inv.enabled()]
+
+    async def one(n):
+        try:
+            return await sample_once(pool, inv, n)
+        except (TransportError, TimeoutError, OSError) as e:
+            return {"node": n, "error": str(e) or "timeout"}
+
+    try:
+        res = await asyncio.gather(*(one(n) for n in names))
+    finally:
+        await pool.close_all()
+    if a.json:
+        emit_json(res)
+        return
+    rows = []
+    for r in res:
+        if "error" in r:
+            rows.append([bad("●") + " " + acc(r["node"]), dim("down"), "", "", r["error"][:60], ""])
+            continue
+        m = r["metrics"] or {}
+        cpu = (m.get("cpu") or {}).get("total")
+        mem = m.get("mem") or {}
+        mem_pct = 100 * mem["used"] / mem["total"] if mem.get("total") else None
+        gpus = m.get("gpus") or []
+        gtxt = " ".join(
+            f"{bar(g.get('util'), 6)} {g.get('util') or 0:>3.0f}%"
+            + (f" {human_bytes(g['mem_used'])}/{human_bytes(g['mem_total'])}" if g.get("mem_total") else "")
+            + (f" {g['temp']:.0f}°C" if g.get("temp") is not None else "")
+            for g in gpus
+        ) or dim("no gpu")
+        rows.append([
+            ok("●") + " " + acc(r["node"]), r["os"],
+            f"{bar(cpu)} {cpu or 0:5.1f}%", f"{bar(mem_pct)} {human_bytes(mem.get('used'))}/{human_bytes(mem.get('total'))}",
+            gtxt, f"{r['rtt_ms']:.1f}ms",
+        ])  # fmt: skip
+    table(rows, ["NODE", "OS", "CPU", "MEM", "GPU", "RTT"])
+
+
+def _runner(inv):
+    from rigdeck.jobs import JobRunner, JobStore
+
+    pool = Pool(inv)
+    return pool, JobRunner(inv, pool, JobStore())
+
+
+async def cmd_run(a, inv: Inventory):
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+    if not cmd:
+        raise SystemExit("usage: rigdeck run [--node N|auto] [--gpus auto|0,1|none] -- <command>")
+    command = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
+    pool, runner = _runner(inv)
+    try:
+        job = await runner.submit(a.node, command, gpus=a.gpus, workdir=a.workdir or "", sync=a.sync,
+                                  min_free_gb=a.min_free_gb, excludes=set(a.exclude or []))  # fmt: skip
+        if a.json and not a.follow:
+            emit_json(job.to_json())
+            return
+        print(
+            f"{ok('▶')} job {acc(job.id)} on {acc(job.node)}  pid {job.pid}  gpus {job.gpus or '-'}  cwd {job.workdir or '~'}"
+        )
+        if a.follow:
+            return await _follow(runner, job)
+    finally:
+        await pool.close_all()
+
+
+async def _follow(runner, job) -> int:
+    offset = 0
+    while True:
+        data, offset = await runner.read_log(job, offset)
+        if data:
+            sys.stdout.write(data.decode("utf-8", errors="replace"))
+            sys.stdout.flush()
+        if not job.active and not data:
+            break
+        if not data:
+            job = await runner.refresh(job)
+            await asyncio.sleep(1)
+    color = ok if job.status == "done" else bad
+    print(f"\n{color('■')} job {job.id} {job.status} (exit {job.exit_code})")
+    return 0 if job.status == "done" else 1
+
+
+async def cmd_jobs(a, inv):
+    pool, runner = _runner(inv)
+    try:
+        jobs = runner.store.list(a.limit)
+        for j in jobs:
+            if j.active and j.node in inv.nodes:
+                try:
+                    await runner.refresh(j)
+                except TransportError:
+                    pass
+    finally:
+        await pool.close_all()
+    if a.json:
+        emit_json([j.to_json() for j in jobs])
+        return
+    colors = {"running": acc, "done": ok, "failed": bad, "killed": warn, "lost": warn, "pending": dim}
+    rows = [[acc(j.id), j.node, colors.get(j.status, str)(j.status), "" if j.exit_code is None else str(j.exit_code),
+             j.gpus or "-", time.strftime("%m-%d %H:%M", time.localtime(j.created)), j.command[:60]] for j in jobs]  # fmt: skip
+    table(rows, ["JOB", "NODE", "STATUS", "EXIT", "GPU", "CREATED", "COMMAND"])
+
+
+async def cmd_pull(a, inv):
+    pool, runner = _runner(inv)
+    try:
+        job = runner.store.get(a.job)
+        out, files, nbytes = await runner.pull(job, a.path or "", a.to)
+    finally:
+        await pool.close_all()
+    if a.json:
+        emit_json({"job": job.id, "dest": str(out), "files": files, "bytes": nbytes})
+    else:
+        print(f"{ok('⇩')} job {acc(job.id)} → {out}  ({files} files, {human_bytes(nbytes)})")
+
+
+async def cmd_sweep(a, inv):
+    from rigdeck.sweep import read_commands, run_sweep
+
+    text = sys.stdin.read() if a.file == "-" else open(os.path.expanduser(a.file), encoding="utf-8").read()
+    commands = read_commands(text)
+    if not commands:
+        raise SystemExit("no commands in the file (one per line, '#' for comments)")
+    pool, runner = _runner(inv)
+    events = []
+
+    def on_event(kind, info):
+        events.append({"event": kind, **info})
+        if a.json:
+            print(json.dumps({"event": kind, **info}, ensure_ascii=False), flush=True)
+            return
+        if kind == "slots":
+            print(
+                f"{ok('●')} {len(info['slots'])} slots: {', '.join(info['slots'])}   {len(commands)} commands"
+            )
+        elif kind == "start":
+            print(
+                f"{acc('▶')} [{info['index']:>3}] {info['slot']:<12} job {info['job']}  {dim(info['command'][:70])}"
+            )
+        elif kind == "end":
+            color = ok if info["status"] == "done" else bad
+            print(
+                f"{color('■')} {info['slot']:<12} job {info['job']} {info['status']}   {info['finished']}/{info['total']}"
+            )
+        elif kind in ("slot-dead", "warn"):
+            print(f"{warn('!')} {info['slot']}: {info['error']}")
+        elif kind == "summary":
+            print(f"{ok('Σ')} {info['ok']}/{info['total']} succeeded in {info['seconds']} s.  "
+                  f"Pull results: {acc('rigdeck pull <job> [path]')}")  # fmt: skip
+
+    try:
+        done = await run_sweep(runner, commands, sync=a.sync, nodes=a.nodes.split(",") if a.nodes else None,
+                               min_free_gb=a.min_free_gb, use_mac=a.use_mac, on_event=on_event)  # fmt: skip
+    finally:
+        await pool.close_all()
+    return 0 if all(j.status == "done" for j in done) else 1
+
+
+async def cmd_logs(a, inv):
+    pool, runner = _runner(inv)
+    try:
+        job = runner.store.get(a.job)
+        if a.follow:
+            return await _follow(runner, job)
+        offset = 0
+        while True:
+            data, offset = await runner.read_log(job, offset)
+            if not data:
+                break
+            sys.stdout.write(data.decode("utf-8", errors="replace"))
+    finally:
+        await pool.close_all()
+
+
+async def cmd_kill(a, inv):
+    pool, runner = _runner(inv)
+    try:
+        job = await runner.kill(runner.store.get(a.job))
+        print(f"{warn('■')} job {job.id} killed")
+    finally:
+        await pool.close_all()
+
+
+async def cmd_probe_show(a, inv):
+    print(probes.probe_script(a.os, a.interval))
+
+
+def cmd_serve(a, inv: Inventory):
+    import tempfile
+
+    import uvicorn
+
+    from rigdeck.server import create_app
+
+    if a.demo:
+        from rigdeck.demo import demo_nodes
+
+        inv = Inventory(path=__import__("pathlib").Path(tempfile.mkdtemp()) / "demo-nodes.toml")
+        for n in demo_nodes():
+            inv.nodes[n.name] = n
+    app = create_app(inv, a.port, interval=a.interval, demo=a.demo)
+    url = f"http://127.0.0.1:{a.port}/"
+    print(f"{ok('●')} rigdeck {__version__} deck → {acc(url)}{'   ' + warn('[DEMO DATA]') if a.demo else ''}")
+    if a.open:
+        import webbrowser
+
+        webbrowser.open(url)
+    uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
+
+
+def cmd_mcp(a, inv):
+    from rigdeck.mcp_server import main as mcp_main
+
+    mcp_main()
+
+
+# ───────────────────────────────────────────────────────────── parser
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="rigdeck", description="Agentless SSH compute fleet + telemetry deck.")
+    p.add_argument("--version", action="version", version=f"rigdeck {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def jflag(sp):
+        sp.add_argument("--json", action="store_true", help="machine-readable output")
+        return sp
+
+    sub.add_parser("init", help="create ~/.rigdeck and the dedicated SSH key").set_defaults(fn=cmd_init)
+
+    k = sub.add_parser("key", help="ssh key").add_subparsers(dest="sub", required=True)
+    jflag(k.add_parser("show", help="print the public key")).set_defaults(fn=cmd_key_show)
+
+    n = sub.add_parser("node", help="manage nodes").add_subparsers(dest="sub", required=True)
+    na = jflag(n.add_parser("add", help="add a node and set up key login (asks password once)"))
+    na.add_argument("name")
+    na.add_argument("--host", required=True)
+    na.add_argument("--port", type=int, default=22)
+    na.add_argument("--user")
+    na.add_argument("--jump", help="hop through another node (ProxyJump)")
+    na.add_argument("--tag", action="append")
+    na.add_argument("--env-setup", help='shell line run before each job, e.g. "conda activate torch"')
+    na.add_argument("--workdir", help="default job directory on the node")
+    na.add_argument("--note")
+    na.add_argument("--no-connect", action="store_true", help="only write the inventory entry")
+    na.add_argument("--force", action="store_true")
+    na.set_defaults(fn=cmd_node_add)
+    nb = jflag(n.add_parser("bootstrap", help="(re)install the key on an existing node"))
+    nb.add_argument("name")
+    nb.set_defaults(fn=cmd_node_bootstrap)
+    nt = jflag(n.add_parser("test", help="connect and describe (all nodes if no name)"))
+    nt.add_argument("name", nargs="?")
+    nt.set_defaults(fn=cmd_node_test)
+    jflag(n.add_parser("ls", help="list nodes")).set_defaults(fn=cmd_node_ls)
+    nr = n.add_parser("rm", help="remove a node")
+    nr.add_argument("name")
+    nr.set_defaults(fn=cmd_node_rm)
+    ns = n.add_parser("set", help="edit fields: rigdeck node set desk port=2222 env_setup='conda activate x'")
+    ns.add_argument("name")
+    ns.add_argument("pairs", nargs="+")
+    ns.set_defaults(fn=cmd_node_set)
+
+    st = jflag(sub.add_parser("status", help="one-shot CPU/GPU/MEM snapshot of every node"))
+    st.add_argument("--node")
+    st.set_defaults(fn=cmd_status)
+
+    r = jflag(sub.add_parser("run", help="run a command on a node (detached; survives disconnects)"))
+    r.add_argument(
+        "--node", default="auto", help="node name, or 'auto' = least-loaded NVIDIA GPU in the fleet"
+    )
+    r.add_argument("--gpus", default="auto", help="'auto' | '0' | '0,1' | 'none' → CUDA_VISIBLE_DEVICES")
+    r.add_argument("--sync", help="upload this local directory first and run inside it")
+    r.add_argument("--exclude", action="append", help="extra names to skip when syncing")
+    r.add_argument("--workdir")
+    r.add_argument("--min-free-gb", type=float, default=0.0, help="only GPUs with this much free VRAM")
+    r.add_argument("-f", "--follow", action="store_true", help="stream the log until the job ends")
+    r.add_argument("cmd", nargs=argparse.REMAINDER)
+    r.set_defaults(fn=cmd_run)
+
+    j = jflag(sub.add_parser("jobs", help="list jobs"))
+    j.add_argument("--limit", type=int, default=20)
+    j.set_defaults(fn=cmd_jobs)
+    sw = jflag(sub.add_parser("sweep", help="fan a list of commands out over every GPU in the fleet"))
+    sw.add_argument("file", help="text file, one command per line ('-' = stdin). {i} → line index")
+    sw.add_argument("--sync", help="upload this local directory to each node once, run inside it")
+    sw.add_argument("--nodes", help="comma-separated subset of nodes (default: all)")
+    sw.add_argument("--use-mac", action="store_true", help="also use this Mac (MPS / CPU) as a slot")
+    sw.add_argument("--min-free-gb", type=float, default=0.0, help="skip GPUs with less free VRAM")
+    sw.set_defaults(fn=cmd_sweep)
+    pl = jflag(sub.add_parser("pull", help="copy a job's results (and log) back to this Mac"))
+    pl.add_argument("job")
+    pl.add_argument("path", nargs="?", help="file/dir relative to the job's working dir (default: all of it)")
+    pl.add_argument("--to", help="destination (default: ./rigdeck-results/<job>)")
+    pl.set_defaults(fn=cmd_pull)
+
+    lg = sub.add_parser("logs", help="print a job log")
+    lg.add_argument("job")
+    lg.add_argument("-f", "--follow", action="store_true")
+    lg.set_defaults(fn=cmd_logs)
+    kl = sub.add_parser("kill", help="kill a job (whole process tree)")
+    kl.add_argument("job")
+    kl.set_defaults(fn=cmd_kill)
+
+    pr = sub.add_parser("probe", help="inspect the probe scripts").add_subparsers(dest="sub", required=True)
+    ps = pr.add_parser("show", help="print exactly what runs on a node")
+    ps.add_argument("os", choices=["linux", "darwin", "windows"])
+    ps.add_argument("--interval", type=float, default=1.0)
+    ps.set_defaults(fn=cmd_probe_show)
+
+    sv = sub.add_parser("serve", help="start the deck (dashboard) on 127.0.0.1")
+    sv.add_argument("--port", type=int, default=7310)
+    sv.add_argument("--interval", type=float, default=1.0, help="sampling period in seconds")
+    sv.add_argument("--demo", action="store_true", help="synthetic nodes, for previewing the deck")
+    sv.add_argument("--open", action="store_true", help="open the browser")
+    sv.set_defaults(fn=cmd_serve)
+
+    sub.add_parser("mcp", help="run as an MCP server (stdio) so Claude can drive the fleet").set_defaults(
+        fn=cmd_mcp
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    inv = Inventory()
+    fn = args.fn
+    try:
+        if asyncio.iscoroutinefunction(fn):
+            rc = asyncio.run(fn(args, inv))
+        else:
+            rc = fn(args, inv)
+    except KeyboardInterrupt:
+        return 130
+    except (KeyError, ValueError, AuthError, TransportError) as e:
+        msg = e.args[0] if isinstance(e, KeyError) and e.args else str(e)
+        if getattr(args, "json", False):
+            emit_json({"error": msg})
+        else:
+            print(f"{bad('✖')} {msg}", file=sys.stderr)
+        return 2
+    return rc or 0

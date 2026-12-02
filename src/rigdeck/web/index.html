@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rigdeck</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 1h11v11l-3 3H1V4z' fill='%2308111d' stroke='%237fd3ff'/%3E%3Cpath d='M3 10 L6 6 L8 9 L10 5 L13 8' stroke='%23b38714' stroke-width='1.6' fill='none'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-token="__RIGDECK_TOKEN__" data-version="__RIGDECK_VERSION__">
+
+<header class="rail" aria-label="Fleet totals">
+ <div class="rail-in">
+  <div class="brand">
+    <span class="brand-name">rigdeck</span>
+    <span class="brand-ver">v__RIGDECK_VERSION__</span>
+  </div>
+  <dl class="totals" id="totals">
+    <div><dt>Nodes online</dt><dd id="t-nodes">–</dd></div>
+    <div><dt>NVIDIA GPUs</dt><dd id="t-gpus">–</dd></div>
+    <div><dt>VRAM in use</dt><dd id="t-vram">–</dd></div>
+    <div><dt>GPU power</dt><dd id="t-power">–</dd></div>
+    <div><dt>CPU threads</dt><dd id="t-threads">–</dd></div>
+  </dl>
+  <div class="rail-right">
+    <span class="demo-flag" id="demo-flag" hidden>Demo data: synthetic nodes</span>
+    <span class="link" id="link"><i class="led" aria-hidden="true"></i><span id="link-text">Connecting</span></span>
+    <time class="clock" id="clock">--:--:--</time>
+  </div>
+ </div>
+</header>
+
+<main class="rack" id="rack" aria-label="Nodes"></main>
+
+<section class="rack rack-lower" aria-label="Jobs and wire log">
+  <div class="unit unit-jobs">
+    <div class="ear" aria-hidden="true"></div>
+    <div class="face">
+      <h2 class="unit-title">Jobs</h2>
+      <form class="launch" id="launch" autocomplete="off">
+        <label class="field f-node">Node
+          <select id="j-node"><option value="auto">Least-loaded GPU</option></select>
+        </label>
+        <label class="field f-gpus">GPUs
+          <input id="j-gpus" value="auto" spellcheck="false" aria-describedby="gpus-hint">
+        </label>
+        <label class="field f-cmd">Command
+          <input id="j-cmd" placeholder="python train.py --epochs 10" spellcheck="false" required>
+        </label>
+        <button class="key key-primary" type="submit" id="j-run">Run job</button>
+        <label class="field f-sync">Code folder on this Mac (optional)
+          <input id="j-sync" placeholder="~/Documents/my-project" spellcheck="false">
+        </label>
+        <label class="field f-wd">Working directory on the node
+          <input id="j-wd" placeholder="~ (home)" spellcheck="false">
+        </label>
+        <p class="hint" id="gpus-hint">GPUs: <b>auto</b> picks the least-busy card, <b>0,1</b> pins cards, <b>none</b> hides them. A code folder is uploaded first (changed files only) and the job runs inside it. To spread many runs over every GPU, use <code>rigdeck sweep runs.txt --sync .</code></p>
+        <p class="form-error" id="j-error" role="alert" hidden></p>
+      </form>
+      <div class="jobs-split">
+        <table class="jobs" aria-label="Job list">
+          <thead><tr><th>Status</th><th>Job</th><th>Node</th><th>GPU</th><th>Command</th><th>Started</th><th></th></tr></thead>
+          <tbody id="jobs-body"></tbody>
+        </table>
+        <div class="glass logview" id="logview">
+          <div class="glass-head"><span id="log-title">Select a job to read its log</span><button class="key key-small" id="log-kill" type="button" hidden>Kill</button></div>
+          <pre id="log-text" tabindex="0" aria-live="off"></pre>
+        </div>
+      </div>
+    </div>
+    <div class="ear" aria-hidden="true"></div>
+  </div>
+
+  <div class="unit unit-wire">
+    <div class="ear" aria-hidden="true"></div>
+    <div class="face">
+      <h2 class="unit-title">Wire
+        <span class="unit-sub">every command this deck sent, as sent</span>
+      </h2>
+      <div class="glass wire">
+        <ol id="wire" aria-live="off"></ol>
+      </div>
+      <p class="probe-links">Probe source:
+        <a href="/api/probe/linux" target="_blank" rel="noopener">Linux / WSL</a>
+        <a href="/api/probe/windows" target="_blank" rel="noopener">Windows</a>
+        <a href="/api/probe/darwin" target="_blank" rel="noopener">macOS</a>
+      </p>
+    </div>
+    <div class="ear" aria-hidden="true"></div>
+  </div>
+</section>
+
+<section class="rack" aria-label="Connect a machine" style="margin-top:12px">
+  <div class="unit unit-add">
+    <div class="face">
+      <h2 class="unit-title">Connect a machine
+        <span class="unit-sub">a PC on your LAN, a rented GPU box, anything you can SSH into</span>
+      </h2>
+      <form class="addnode" id="addnode" autocomplete="off">
+        <label class="field">Name<input id="a-name" placeholder="desk" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,31}" spellcheck="false"></label>
+        <label class="field">Host<input id="a-host" placeholder="192.168.1.20 or connect.example.com" required spellcheck="false"></label>
+        <label class="field">Port<input id="a-port" value="22" inputmode="numeric" spellcheck="false"></label>
+        <label class="field">User<input id="a-user" placeholder="root" spellcheck="false"></label>
+        <label class="field">Via node<select id="a-jump"><option value="">Direct</option></select></label>
+        <button class="key key-primary" type="submit" id="a-go">Connect</button>
+        <label class="field" style="grid-column: 1 / -1">Environment setup, run before every job (optional)
+          <input id="a-env" placeholder="source ~/miniconda3/bin/activate torch" spellcheck="false"></label>
+        <p class="hint">rigdeck signs in with its own key. If the machine doesn't accept that key yet, you get the key to paste into the provider's console, or a one-line command that asks the password once in your own terminal. Passwords never pass through this page.</p>
+        <div class="addnode-result" id="a-result" aria-live="polite" hidden></div>
+      </form>
+    </div>
+  </div>
+</section>
+
+<template id="tpl-node">
+  <article class="unit node">
+    <div class="ear" aria-hidden="true"></div>
+    <div class="face">
+      <div class="ident">
+        <p class="status"><i class="led" aria-hidden="true"></i><span class="status-text"></span></p>
+        <h2 class="node-name"></h2>
+        <dl class="spec">
+          <div><dt>System</dt><dd class="s-os"></dd></div>
+          <div><dt>Address</dt><dd class="s-addr"></dd></div>
+          <div><dt>CPU</dt><dd class="s-cpu"></dd></div>
+          <div><dt>Memory</dt><dd class="s-mem"></dd></div>
+          <div><dt>Network</dt><dd class="s-net">–</dd></div>
+          <div><dt>Link</dt><dd class="s-rtt">–</dd></div>
+        </dl>
+        <p class="tags"></p>
+        <button class="key key-small reconnect" type="button">Reconnect</button>
+      </div>
+      <div class="screens">
+        <div class="glass scope">
+          <canvas class="scope-canvas" role="img"></canvas>
+          <div class="nosignal" hidden><b>No signal</b><span class="nosignal-msg"></span></div>
+          <div class="tip" hidden></div>
+        </div>
+        <div class="cores-row">
+          <span class="cores-label"></span>
+          <div class="glass cores"><canvas class="cores-canvas" role="img"></canvas></div>
+        </div>
+      </div>
+      <div class="readouts">
+        <div class="gpu-list"></div>
+        <div class="sys">
+          <div class="meter m-cpu"><span class="m-name"><i class="chip ch-cpu"></i>CPU</span><span class="m-val"><b>–</b>%</span><span class="m-sub"></span></div>
+          <div class="meter m-mem"><span class="m-name"><i class="chip ch-mem"></i>Memory</span><span class="m-val"><b>–</b></span><span class="m-sub"></span></div>
+        </div>
+      </div>
+    </div>
+    <div class="ear" aria-hidden="true"></div>
+  </article>
+</template>
+
+<script src="/static/app.js" defer></script>
+</body>
+</html>

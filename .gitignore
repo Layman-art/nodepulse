@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# rigdeck runtime state never lives in the repo (it is in ~/.rigdeck),
+# but guard against accidental copies anyway.
+.rigdeck/
+nodes.toml
+known_hosts
+id_ed25519*
+*.db
+token
+
+# OS
+.DS_Store
+
+# local tooling / outputs
+.claude/
+rigdeck-results/
