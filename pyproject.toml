@@ -1,7 +1,7 @@
 [project]
 name = "rigdeck"
-version = "0.1.1"
-description = "Agentless SSH compute fleet: pool CPU/GPU across your own machines and rented boxes, with a hard-core telemetry deck."
+version = "0.2.0"
+description = "Agentless SSH compute fleet: pool CPU/GPU across your own machines and rented boxes, with a clean real-time telemetry deck."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

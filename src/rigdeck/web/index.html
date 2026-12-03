@@ -3,153 +3,304 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rigdeck</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 1h11v11l-3 3H1V4z' fill='%2308111d' stroke='%237fd3ff'/%3E%3Cpath d='M3 10 L6 6 L8 9 L10 5 L13 8' stroke='%23b38714' stroke-width='1.6' fill='none'/%3E%3C/svg%3E">
+<title>rigdeck · 算力设备总览</title>
+<link rel="icon" type="image/png" href="/static/icon.png">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body data-token="__RIGDECK_TOKEN__" data-version="__RIGDECK_VERSION__">
 
-<header class="rail" aria-label="Fleet totals">
- <div class="rail-in">
-  <div class="brand">
-    <span class="brand-name">rigdeck</span>
-    <span class="brand-ver">v__RIGDECK_VERSION__</span>
+<header class="topbar" aria-label="顶部导航与汇总">
+  <div class="topbar-in">
+    <div class="topbar-left">
+      <div class="brand">
+        <img class="brand-icon" src="/static/icon.png" alt="rigdeck" width="26" height="26">
+        <span class="brand-name">rigdeck</span>
+        <span class="brand-ver">v__RIGDECK_VERSION__</span>
+      </div>
+      <nav class="nav-tabs" role="tablist" aria-label="视图切换">
+        <button class="nav-tab is-active" id="tab-overview" role="tab" aria-selected="true" data-view="overview" type="button">设备总览</button>
+        <button class="nav-tab" id="tab-jobs" role="tab" aria-selected="false" data-view="jobs" type="button">
+          <span>算力任务</span>
+          <span class="tab-badge" id="running-badge" hidden>0</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="fleet-pills" id="totals" aria-label="集群汇总">
+      <span class="fpill"><span class="fpill-k">在线</span><strong id="t-nodes">–</strong></span>
+      <span class="fpill" id="fp-gpus"><span class="fpill-k">GPU</span><strong id="t-gpus">–</strong></span>
+      <span class="fpill" id="fp-vram"><span class="fpill-k">显存</span><strong id="t-vram">–</strong></span>
+      <span class="fpill" id="fp-power" hidden><span class="fpill-k">功耗</span><strong id="t-power">–</strong></span>
+    </div>
+
+    <div class="topbar-right">
+      <span class="demo-pill" id="demo-flag" hidden>演示模式</span>
+      <span class="conn-status" id="link" title="实时连接状态">
+        <i class="dot" aria-hidden="true"></i>
+        <span id="link-text">连接中</span>
+      </span>
+      <button class="btn btn-ghost" id="btn-add-node" type="button">+ 添加设备</button>
+      <button class="btn btn-primary" id="btn-quick-run" type="button">派发任务</button>
+      <button class="btn btn-icon" id="btn-wire" type="button" title="查看 SSH 通信日志" aria-label="查看 SSH 通信日志">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="4 6 8 10 4 14"></polyline>
+          <line x1="10" y1="14" x2="16" y2="14"></line>
+        </svg>
+      </button>
+    </div>
   </div>
-  <dl class="totals" id="totals">
-    <div><dt>Nodes online</dt><dd id="t-nodes">–</dd></div>
-    <div><dt>NVIDIA GPUs</dt><dd id="t-gpus">–</dd></div>
-    <div><dt>VRAM in use</dt><dd id="t-vram">–</dd></div>
-    <div><dt>GPU power</dt><dd id="t-power">–</dd></div>
-    <div><dt>CPU threads</dt><dd id="t-threads">–</dd></div>
-  </dl>
-  <div class="rail-right">
-    <span class="demo-flag" id="demo-flag" hidden>Demo data: synthetic nodes</span>
-    <span class="link" id="link"><i class="led" aria-hidden="true"></i><span id="link-text">Connecting</span></span>
-    <time class="clock" id="clock">--:--:--</time>
-  </div>
- </div>
 </header>
 
-<main class="rack" id="rack" aria-label="Nodes"></main>
-
-<section class="rack rack-lower" aria-label="Jobs and wire log">
-  <div class="unit unit-jobs">
-    <div class="ear" aria-hidden="true"></div>
-    <div class="face">
-      <h2 class="unit-title">Jobs</h2>
-      <form class="launch" id="launch" autocomplete="off">
-        <label class="field f-node">Node
-          <select id="j-node"><option value="auto">Least-loaded GPU</option></select>
-        </label>
-        <label class="field f-gpus">GPUs
-          <input id="j-gpus" value="auto" spellcheck="false" aria-describedby="gpus-hint">
-        </label>
-        <label class="field f-cmd">Command
-          <input id="j-cmd" placeholder="python train.py --epochs 10" spellcheck="false" required>
-        </label>
-        <button class="key key-primary" type="submit" id="j-run">Run job</button>
-        <label class="field f-sync">Code folder on this Mac (optional)
-          <input id="j-sync" placeholder="~/Documents/my-project" spellcheck="false">
-        </label>
-        <label class="field f-wd">Working directory on the node
-          <input id="j-wd" placeholder="~ (home)" spellcheck="false">
-        </label>
-        <p class="hint" id="gpus-hint">GPUs: <b>auto</b> picks the least-busy card, <b>0,1</b> pins cards, <b>none</b> hides them. A code folder is uploaded first (changed files only) and the job runs inside it. To spread many runs over every GPU, use <code>rigdeck sweep runs.txt --sync .</code></p>
-        <p class="form-error" id="j-error" role="alert" hidden></p>
-      </form>
-      <div class="jobs-split">
-        <table class="jobs" aria-label="Job list">
-          <thead><tr><th>Status</th><th>Job</th><th>Node</th><th>GPU</th><th>Command</th><th>Started</th><th></th></tr></thead>
-          <tbody id="jobs-body"></tbody>
-        </table>
-        <div class="glass logview" id="logview">
-          <div class="glass-head"><span id="log-title">Select a job to read its log</span><button class="key key-small" id="log-kill" type="button" hidden>Kill</button></div>
-          <pre id="log-text" tabindex="0" aria-live="off"></pre>
+<main class="container">
+  <!-- 视图 1：简洁设备总览 -->
+  <section class="view" id="view-overview" aria-label="设备总览">
+    <div class="node-grid" id="rack"></div>
+    <div class="empty-hint" id="empty-rack" hidden>
+      <div class="empty-hint-body">
+        <strong>当前仅接入了本机</strong>
+        <p>添加你的台式机、笔记本、服务器或云端 GPU 后，即可实时监控并从本机一键调度算力。</p>
+        <div class="empty-hint-actions">
+          <button class="btn btn-primary" id="empty-add-btn" type="button">+ 添加第一台设备</button>
+          <code class="cli-chip">rigdeck node add desk --host 192.168.1.20 --user you</code>
         </div>
       </div>
     </div>
-    <div class="ear" aria-hidden="true"></div>
-  </div>
+  </section>
 
-  <div class="unit unit-wire">
-    <div class="ear" aria-hidden="true"></div>
-    <div class="face">
-      <h2 class="unit-title">Wire
-        <span class="unit-sub">every command this deck sent, as sent</span>
-      </h2>
-      <div class="glass wire">
-        <ol id="wire" aria-live="off"></ol>
+  <!-- 视图 2：算力任务派发与日志 -->
+  <section class="view" id="view-jobs" aria-label="算力任务" hidden>
+    <div class="panel launch-panel">
+      <div class="panel-head">
+        <h2>派发算力任务</h2>
+        <span class="panel-sub">从本机直接调度远端设备或自动选择最空闲 GPU 执行计算</span>
       </div>
-      <p class="probe-links">Probe source:
+      <form class="launch-form" id="launch" autocomplete="off">
+        <label class="field f-node">
+          <span>目标设备</span>
+          <select id="j-node"><option value="auto">自动选择最空闲 GPU</option></select>
+        </label>
+        <label class="field f-gpus">
+          <span>GPU 分配</span>
+          <input id="j-gpus" value="auto" placeholder="auto / 0,1 / none" spellcheck="false">
+        </label>
+        <label class="field f-cmd">
+          <span>运行命令</span>
+          <input id="j-cmd" placeholder="例如：python train.py --epochs 10" spellcheck="false" required>
+        </label>
+        <div class="f-submit">
+          <button class="btn btn-primary btn-run" type="submit" id="j-run">开始运行</button>
+        </div>
+        <label class="field f-sync">
+          <span>同步本机代码目录（可选，自动增量上传）</span>
+          <input id="j-sync" placeholder="~/Documents/my-project" spellcheck="false">
+        </label>
+        <label class="field f-wd">
+          <span>远端工作目录（可选）</span>
+          <input id="j-wd" placeholder="~（默认主目录）" spellcheck="false">
+        </label>
+        <p class="form-hint">GPU 填 <b>auto</b> 自动选最空闲显卡，填 <b>0,1</b> 指定卡号，填 <b>none</b> 仅用 CPU。批量多卡并行可在终端执行 <code>rigdeck sweep runs.txt --sync .</code></p>
+        <p class="form-error" id="j-error" role="alert" hidden></p>
+      </form>
+    </div>
+
+    <div class="jobs-layout">
+      <div class="panel jobs-table-panel">
+        <div class="panel-head">
+          <h2>任务记录</h2>
+          <span class="panel-sub" id="jobs-count">共 0 条</span>
+        </div>
+        <div class="table-wrap">
+          <table class="jobs-table" aria-label="任务列表">
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>ID</th>
+                <th>设备</th>
+                <th>GPU</th>
+                <th>命令</th>
+                <th>时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="jobs-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel log-panel">
+        <div class="panel-head log-head">
+          <span class="log-title" id="log-title">选择左侧任务查看实时日志</span>
+          <div class="log-actions">
+            <button class="btn btn-ghost btn-xs" id="log-copy" type="button" hidden>复制</button>
+            <button class="btn btn-danger btn-xs" id="log-kill" type="button" hidden>停止任务</button>
+          </div>
+        </div>
+        <pre class="log-body" id="log-text" tabindex="0" aria-live="off"></pre>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 抽屉：设备详情 -->
+<div class="overlay" id="detail-overlay" hidden>
+  <aside class="drawer" id="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="d-name">
+    <div class="drawer-head">
+      <div class="drawer-title-group">
+        <span class="dot" id="d-dot"></span>
+        <div>
+          <h2 id="d-name">设备详情</h2>
+          <p class="drawer-sub" id="d-sub"></p>
+        </div>
+      </div>
+      <button class="btn btn-icon" id="detail-close" type="button" aria-label="关闭详情">✕</button>
+    </div>
+
+    <div class="drawer-actions">
+      <button class="btn btn-primary btn-sm" id="d-run" type="button">在此设备运行任务</button>
+      <button class="btn btn-ghost btn-sm" id="d-reconnect" type="button">重新连接</button>
+      <button class="btn btn-danger-ghost btn-sm" id="d-remove" type="button" hidden>移除设备</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="detail-section">
+        <div class="section-head">
+          <h3>近 5 分钟负载趋势</h3>
+          <div class="chart-legend" id="d-legend"></div>
+        </div>
+        <div class="chart-box" id="d-chart-box">
+          <canvas id="d-scope" role="img" aria-label="实时负载趋势图"></canvas>
+          <div class="chart-empty" id="d-nosig" hidden>
+            <strong id="d-nosig-title">暂无实时数据</strong>
+            <span id="d-nosig-msg"></span>
+          </div>
+          <div class="chart-tip" id="d-tip" hidden></div>
+        </div>
+      </div>
+
+      <div class="detail-section" id="d-gpu-section">
+        <div class="section-head">
+          <h3>GPU / 加速器详情</h3>
+        </div>
+        <div class="detail-gpu-list" id="d-gpus"></div>
+      </div>
+
+      <div class="detail-section" id="d-cores-section" hidden>
+        <div class="section-head">
+          <h3>CPU 核心占用</h3>
+          <span class="section-meta" id="d-cores-meta"></span>
+        </div>
+        <div class="cores-box">
+          <canvas id="d-cores" role="img" aria-label="CPU 核心占用图"></canvas>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="section-head">
+          <h3>硬件与连接信息</h3>
+        </div>
+        <dl class="detail-specs" id="d-specs"></dl>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- 抽屉：SSH 通信日志（开发/透明审计按需查看） -->
+<div class="overlay" id="wire-overlay" hidden>
+  <aside class="drawer drawer-wide" role="dialog" aria-modal="true" aria-labelledby="wire-title">
+    <div class="drawer-head">
+      <div>
+        <h2 id="wire-title">SSH 通信日志</h2>
+        <p class="drawer-sub">rigdeck 发往各节点的每条命令与耗时</p>
+      </div>
+      <button class="btn btn-icon" id="wire-close" type="button" aria-label="关闭日志">✕</button>
+    </div>
+    <div class="drawer-body wire-body">
+      <ol class="wire-list" id="wire" aria-live="off"></ol>
+      <div class="probe-foot">
+        <span>采集脚本源码：</span>
         <a href="/api/probe/linux" target="_blank" rel="noopener">Linux / WSL</a>
         <a href="/api/probe/windows" target="_blank" rel="noopener">Windows</a>
         <a href="/api/probe/darwin" target="_blank" rel="noopener">macOS</a>
-      </p>
+      </div>
     </div>
-    <div class="ear" aria-hidden="true"></div>
-  </div>
-</section>
+  </aside>
+</div>
 
-<section class="rack" aria-label="Connect a machine" style="margin-top:12px">
-  <div class="unit unit-add">
-    <div class="face">
-      <h2 class="unit-title">Connect a machine
-        <span class="unit-sub">a PC on your LAN, a rented GPU box, anything you can SSH into</span>
-      </h2>
-      <form class="addnode" id="addnode" autocomplete="off">
-        <label class="field">Name<input id="a-name" placeholder="desk" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,31}" spellcheck="false"></label>
-        <label class="field">Host<input id="a-host" placeholder="192.168.1.20 or connect.example.com" required spellcheck="false"></label>
-        <label class="field">Port<input id="a-port" value="22" inputmode="numeric" spellcheck="false"></label>
-        <label class="field">User<input id="a-user" placeholder="root" spellcheck="false"></label>
-        <label class="field">Via node<select id="a-jump"><option value="">Direct</option></select></label>
-        <button class="key key-primary" type="submit" id="a-go">Connect</button>
-        <label class="field" style="grid-column: 1 / -1">Environment setup, run before every job (optional)
-          <input id="a-env" placeholder="source ~/miniconda3/bin/activate torch" spellcheck="false"></label>
-        <p class="hint">rigdeck signs in with its own key. If the machine doesn't accept that key yet, you get the key to paste into the provider's console, or a one-line command that asks the password once in your own terminal. Passwords never pass through this page.</p>
-        <div class="addnode-result" id="a-result" aria-live="polite" hidden></div>
-      </form>
+<!-- 弹窗：添加设备 -->
+<div class="overlay overlay-center" id="add-overlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-title">
+    <div class="drawer-head">
+      <div>
+        <h2 id="add-title">添加设备</h2>
+        <p class="drawer-sub">接入局域网主机、笔记本、云端 GPU 或任意支持 SSH 的算力节点</p>
+      </div>
+      <button class="btn btn-icon" id="add-close" type="button" aria-label="关闭弹窗">✕</button>
     </div>
+    <form class="add-form" id="addnode" autocomplete="off">
+      <label class="field">
+        <span>设备名称</span>
+        <input id="a-name" placeholder="例如：desk 或 4090-cloud" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,31}" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>主机地址</span>
+        <input id="a-host" placeholder="192.168.1.20 或域名" required spellcheck="false">
+      </label>
+      <label class="field">
+        <span>SSH 端口</span>
+        <input id="a-port" value="22" inputmode="numeric" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>用户名</span>
+        <input id="a-user" placeholder="root 或本机用户名" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>跳板机（可选）</span>
+        <select id="a-jump"><option value="">直连</option></select>
+      </label>
+      <label class="field">
+        <span>标签（可选，逗号分隔）</span>
+        <input id="a-tags" placeholder="例如：rtx4090, 实验室" spellcheck="false">
+      </label>
+      <label class="field field-full">
+        <span>环境激活命令（可选，每次任务前自动执行）</span>
+        <input id="a-env" placeholder="例如：source ~/miniconda3/bin/activate torch" spellcheck="false">
+      </label>
+      <p class="form-hint field-full">rigdeck 使用专用密钥免密登录，密码不会经过此页面。若目标设备尚未信任密钥，保存后会提供公钥与终端引导命令。</p>
+      <div class="add-result field-full" id="a-result" aria-live="polite" hidden></div>
+      <div class="modal-foot field-full">
+        <button class="btn btn-ghost" id="add-cancel" type="button">取消</button>
+        <button class="btn btn-primary" type="submit" id="a-go">连接并保存</button>
+      </div>
+    </form>
   </div>
-</section>
+</div>
 
+<!-- 卡片模板 -->
 <template id="tpl-node">
-  <article class="unit node">
-    <div class="ear" aria-hidden="true"></div>
-    <div class="face">
-      <div class="ident">
-        <p class="status"><i class="led" aria-hidden="true"></i><span class="status-text"></span></p>
-        <h2 class="node-name"></h2>
-        <dl class="spec">
-          <div><dt>System</dt><dd class="s-os"></dd></div>
-          <div><dt>Address</dt><dd class="s-addr"></dd></div>
-          <div><dt>CPU</dt><dd class="s-cpu"></dd></div>
-          <div><dt>Memory</dt><dd class="s-mem"></dd></div>
-          <div><dt>Network</dt><dd class="s-net">–</dd></div>
-          <div><dt>Link</dt><dd class="s-rtt">–</dd></div>
-        </dl>
-        <p class="tags"></p>
-        <button class="key key-small reconnect" type="button">Reconnect</button>
+  <article class="node-card" tabindex="0">
+    <header class="card-head">
+      <div class="card-head-left">
+        <i class="dot" aria-hidden="true"></i>
+        <h2 class="node-title"></h2>
+        <div class="node-tags"></div>
       </div>
-      <div class="screens">
-        <div class="glass scope">
-          <canvas class="scope-canvas" role="img"></canvas>
-          <div class="nosignal" hidden><b>No signal</b><span class="nosignal-msg"></span></div>
-          <div class="tip" hidden></div>
-        </div>
-        <div class="cores-row">
-          <span class="cores-label"></span>
-          <div class="glass cores"><canvas class="cores-canvas" role="img"></canvas></div>
-        </div>
+      <div class="card-head-right">
+        <span class="avail-pill"></span>
+        <button class="btn btn-ghost btn-xs card-reconnect" type="button" hidden>重连</button>
       </div>
-      <div class="readouts">
-        <div class="gpu-list"></div>
-        <div class="sys">
-          <div class="meter m-cpu"><span class="m-name"><i class="chip ch-cpu"></i>CPU</span><span class="m-val"><b>–</b>%</span><span class="m-sub"></span></div>
-          <div class="meter m-mem"><span class="m-name"><i class="chip ch-mem"></i>Memory</span><span class="m-val"><b>–</b></span><span class="m-sub"></span></div>
-        </div>
+    </header>
+    <div class="card-body"></div>
+    <footer class="card-foot">
+      <div class="foot-stats">
+        <span class="f-cpu">CPU <b>–</b></span>
+        <span class="f-mem">内存 <b>–</b></span>
+        <span class="f-free" hidden></span>
       </div>
-    </div>
-    <div class="ear" aria-hidden="true"></div>
+      <div class="foot-actions">
+        <button class="link-btn card-run" type="button" hidden>派发</button>
+        <button class="link-btn card-detail" type="button">详情 →</button>
+      </div>
+    </footer>
   </article>
 </template>
 

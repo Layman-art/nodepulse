@@ -1,138 +1,436 @@
-/* rigdeck deck — vanilla JS, no build step, no dependencies.
-   Everything from the server is rendered with textContent (never innerHTML). */
+/* rigdeck v0.2 — vanilla JS, no build step, no external dependencies.
+   All server-supplied values are rendered via textContent (never innerHTML). */
 "use strict";
 
 const TOKEN = document.body.dataset.token;
 const HIST = 300;
-const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const C = {
-  gpu: cssVar("--ch-gpu"), vram: cssVar("--ch-vram"), cpu: cssVar("--ch-cpu"), mem: cssVar("--ch-mem"),
-  grid: cssVar("--grid"), gridMajor: cssVar("--grid-major"), ink: cssVar("--glass-ink"), ink2: cssVar("--glass-ink-2"),
-};
-const FONT_TEXT = cssVar("--f-ui");
 const $ = (s, r = document) => r.querySelector(s);
 
-function h(tag, props = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (v == null) continue;
-    if (k === "class") e.className = v;
-    else if (k === "text") e.textContent = v;
-    else if (k.startsWith("data-") || k.startsWith("aria-")) e.setAttribute(k, v);
-    else e[k] = v;
-  }
-  for (const k of kids) if (k != null && k !== false) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
-  return e;
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
-// ───────────────────────────────────────────── formatting
-const GiB = 1024 ** 3;
-function fmtGB(n, digits = 1) { return n == null ? "–" : (n / GiB).toFixed(n / GiB >= 100 ? 0 : digits); }
-function fmtBytes(n) {
-  if (n == null) return "–";
-  if (n >= GiB) return `${(n / GiB).toFixed(1)} GB`;
-  return `${Math.round(n / 1024 ** 2)} MB`;
-}
-function fmtRate(n) {
-  if (n == null) return "–";
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)} MB/s`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(0)} KB/s`;
-  return `${Math.round(n)} B/s`;
-}
-function fmtNum(n, d = 0) { return n == null || Number.isNaN(n) ? "–" : Number(n).toFixed(d); }
-function fmtAgo(sec) {
-  if (sec < 60) return `${Math.round(sec)} s`;
-  if (sec < 3600) return `${Math.round(sec / 60)} min`;
-  if (sec < 86400) return `${(sec / 3600).toFixed(1)} h`;
-  return `${Math.round(sec / 86400)} d`;
-}
-function hhmmss(ts) { return new Date(ts * 1000).toLocaleTimeString("en-GB", { hour12: false }); }
-function shortGpu(name) { return (name || "GPU").replace(/^NVIDIA\s+(GeForce\s+)?/i, ""); }
-const STATUS_TEXT = { up: "Online", connecting: "Connecting", down: "Offline", idle: "Waiting", disabled: "Disabled" };
-
-// ───────────────────────────────────────────── GPU ring gauge (SVG)
-// Outer 270° arc = GPU utilisation, inner arc = VRAM in use. Ticks every 10 %.
-const SVGNS = "http://www.w3.org/2000/svg";
-function makeRing() {
-  const svg = document.createElementNS(SVGNS, "svg");
-  svg.setAttribute("viewBox", "0 0 120 120");
-  svg.setAttribute("class", "ring");
-  svg.setAttribute("aria-hidden", "true");
-  const arc = (r) => 0.75 * 2 * Math.PI * r;
-  const mk = (cls, r, dash) => {
-    const c = document.createElementNS(SVGNS, "circle");
-    c.setAttribute("cx", "60"); c.setAttribute("cy", "60"); c.setAttribute("r", String(r));
-    c.setAttribute("class", cls);
-    c.style.strokeDasharray = dash;
-    svg.append(c);
-    return c;
-  };
-  const tickGap = arc(57) / 10 - 1.2;
-  mk("ticks", 57, `${Array(10).fill(`1.2 ${tickGap.toFixed(2)}`).join(" ")} 1.2 999`);
-  mk("track", 50, `${arc(50)} 999`);
-  const val = mk("val", 50, "0 999");
-  const vtrack = mk("vtrack", 40, `${arc(40)} 999`);
-  const vval = mk("vval", 40, "0 999");
-  return {
-    svg,
-    set(util, vram) {
-      val.style.strokeDasharray = `${(arc(50) * Math.max(0, Math.min(100, util))) / 100} 999`;
-      const has = vram != null;
-      vtrack.style.display = vval.style.display = has ? "" : "none";
-      if (has) vval.style.strokeDasharray = `${(arc(40) * Math.max(0, Math.min(100, vram))) / 100} 999`;
-    },
-  };
-}
-
-// ───────────────────────────────────────────── state
-const S = {
-  nodes: new Map(), jobs: new Map(), demo: false, interval: 1,
-  selJob: null, logOffset: 0, logTimer: null, ws: null,
+const COLORS = {
+  gpu: cssVar("--ch-gpu"),
+  vram: cssVar("--ch-vram"),
+  cpu: cssVar("--ch-cpu"),
+  mem: cssVar("--ch-mem"),
+  grid: cssVar("--chart-grid"),
+  axis: cssVar("--chart-axis"),
+  text: cssVar("--text"),
+  text2: cssVar("--text-2"),
+  text3: cssVar("--text-3"),
+  font: cssVar("--f-ui"),
 };
 
-// ───────────────────────────────────────────── node view
-class NodeView {
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null) continue;
+    if (k === "class") el.className = v;
+    else if (k === "text") el.textContent = v;
+    else if (k.startsWith("data-") || k.startsWith("aria-")) el.setAttribute(k, v);
+    else el[k] = v;
+  }
+  for (const k of kids) {
+    if (k != null && k !== false) el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+  return el;
+}
+
+// ───────────────────────────────────────────────────────────── formatting
+const GiB = 1024 ** 3;
+const MiB = 1024 ** 2;
+
+function fmtGB(bytes, digits = 1) {
+  if (bytes == null) return "–";
+  const g = bytes / GiB;
+  return g >= 100 ? g.toFixed(0) : g.toFixed(digits);
+}
+
+function fmtBytes(bytes) {
+  if (bytes == null) return "–";
+  if (bytes >= GiB) return `${fmtGB(bytes, 1)} GB`;
+  return `${Math.round(bytes / MiB)} MB`;
+}
+
+function fmtRate(bps) {
+  if (bps == null) return "–";
+  if (bps >= 1e6) return `${(bps / 1e6).toFixed(1)} MB/s`;
+  if (bps >= 1e3) return `${(bps / 1e3).toFixed(0)} KB/s`;
+  return `${Math.round(bps)} B/s`;
+}
+
+function fmtCompactRate(bps) {
+  if (bps == null) return "–";
+  if (bps >= 1e6) return `${(bps / 1e6).toFixed(1)}M`;
+  if (bps >= 1e3) return `${(bps / 1e3).toFixed(0)}K`;
+  return `${Math.round(bps)}B`;
+}
+
+function fmtNum(n, d = 0) {
+  return n == null || Number.isNaN(n) ? "–" : Number(n).toFixed(d);
+}
+
+function fmtDurationZh(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  if (sec < 60) return `${sec} 秒`;
+  const m = Math.floor(sec / 60);
+  if (m < 60) return `${m} 分钟`;
+  const hr = Math.floor(m / 60);
+  if (hr < 24) {
+    const rm = m % 60;
+    return rm ? `${hr} 小时 ${rm} 分` : `${hr} 小时`;
+  }
+  const d = Math.floor(hr / 24);
+  const rh = hr % 24;
+  return rh ? `${d} 天 ${rh} 小时` : `${d} 天`;
+}
+
+function fmtAgoZh(sec) {
+  sec = Math.max(0, sec);
+  if (sec < 10) return "刚刚";
+  if (sec < 60) return `${Math.round(sec)} 秒前`;
+  if (sec < 3600) return `${Math.round(sec / 60)} 分钟前`;
+  if (sec < 86400) return `${Math.round(sec / 3600)} 小时前`;
+  return `${Math.round(sec / 86400)} 天前`;
+}
+
+function hhmmss(ts) {
+  return new Date(ts * 1000).toLocaleTimeString("en-GB", { hour12: false });
+}
+
+function shortGpu(name) {
+  return (name || "GPU")
+    .replace(/^NVIDIA\s+(GeForce\s+)?/i, "")
+    .replace(/\s+Laptop\s+GPU$/i, " Laptop");
+}
+
+function shortCpu(name) {
+  if (!name) return "–";
+  return name
+    .replace(/\(R\)|\(TM\)/g, "")
+    .replace(/^Intel\s+/i, "")
+    .replace(/^AMD\s+/i, "")
+    .replace(/\s+Processor$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function shortOs(os) {
+  if (!os) return "–";
+  const wsl = /WSL/i.test(os);
+  let s = os.replace(/\s*\([^)]*\)\s*/g, "").trim();
+  s = s.replace(/\s+10\.0\.\d+$/, "");
+  s = s.replace(/\s+LTS$/i, "");
+  s = s.replace(/^(Ubuntu\s+\d+\.\d+)\.\d+/i, "$1");
+  if (wsl && !/WSL/i.test(s)) s += " WSL";
+  return s;
+}
+
+function shortProc(name) {
+  return (name || "proc").replace(/\.exe$/i, "");
+}
+
+const NODE_STATUS_ZH = {
+  up: "在线",
+  connecting: "连接中",
+  down: "离线",
+  idle: "等待中",
+  disabled: "已停用",
+};
+
+const JOB_STATUS_ZH = {
+  running: "运行中",
+  done: "已完成",
+  failed: "失败",
+  killed: "已终止",
+  lost: "失联",
+  pending: "等待中",
+};
+
+function utilLevelClass(pct) {
+  if (pct >= 85) return "lvl-hot";
+  if (pct >= 55) return "lvl-warn";
+  return "";
+}
+
+function barLevelClass(pct) {
+  if (pct >= 75) return "lvl-high";
+  if (pct >= 40) return "lvl-mid";
+  return "";
+}
+
+function gpuVramPct(g, hostMemTotal) {
+  if (!g.unified && g.mem_total) return (100 * (g.mem_used || 0)) / g.mem_total;
+  if (g.unified && hostMemTotal && g.mem_used != null) return (100 * g.mem_used) / hostMemTotal;
+  return null;
+}
+
+function isGpuIdle(g, hostMemTotal) {
+  const util = g.util ?? 0;
+  const vpct = gpuVramPct(g, hostMemTotal) ?? 0;
+  return util < 15 && vpct < 25 && !(g.procs && g.procs.length);
+}
+
+function computeAvailPill(hd, latest) {
+  if (hd.status === "down") return { text: "离线", cls: "is-danger" };
+  if (hd.status === "connecting") return { text: "连接中", cls: "is-warn" };
+  if (hd.status === "disabled") return { text: "已停用", cls: "is-muted" };
+  if (hd.status !== "up") return { text: "等待中", cls: "is-muted" };
+
+  const gpus = latest?.gpus || [];
+  const hostMemTotal = latest?.mem?.total || hd.facts?.mem_total || 0;
+  if (!gpus.length) {
+    const cpu = latest?.cpu?.total ?? 0;
+    return cpu >= 75 ? { text: "高负载", cls: "is-warn" } : { text: "CPU 节点", cls: "is-ok" };
+  }
+  if (gpus.length === 1 && gpus[0].unified) {
+    return (gpus[0].util ?? 0) >= 20
+      ? { text: "计算中", cls: "is-sky" }
+      : { text: "实时待命", cls: "is-ok" };
+  }
+  let idle = 0;
+  let full = 0;
+  for (const g of gpus) {
+    const vpct = gpuVramPct(g, hostMemTotal) ?? 0;
+    if (isGpuIdle(g, hostMemTotal)) idle++;
+    else if ((g.util ?? 0) >= 85 || vpct >= 80) full++;
+  }
+  const busy = gpus.length - idle;
+  if (idle === gpus.length) {
+    return { text: gpus.length > 1 ? `${gpus.length}卡空闲` : "GPU 空闲", cls: "is-ok" };
+  }
+  if (idle > 0) {
+    return { text: `${idle}空 · ${busy}忙`, cls: "is-warn" };
+  }
+  if (full > 0) {
+    return { text: gpus.length > 1 ? `${full}满卡` : "满载运行", cls: "is-danger" };
+  }
+  return { text: gpus.length > 1 ? `${busy}卡运行` : "运行中", cls: "is-warn" };
+}
+
+function gpuTileBadge(g, vpct) {
+  const procs = (g.procs || []).slice().sort((a, b) => (b.mem || 0) - (a.mem || 0));
+  if (procs.length) {
+    const name = shortProc(procs[0].name);
+    const label = procs.length > 1 ? `${name} +${procs.length - 1}` : name;
+    return { text: label, cls: "is-proc", title: procs.map((p) => `${p.name} (PID ${p.pid})`).join("\n") };
+  }
+  if (g.unified) {
+    return (g.util ?? 0) >= 20
+      ? { text: "计算中", cls: "is-active", title: "" }
+      : { text: "实时待命", cls: "is-idle", title: "" };
+  }
+  if ((g.util ?? 0) >= 15 || (vpct ?? 0) >= 25) {
+    return { text: "使用中", cls: "is-active", title: "" };
+  }
+  return { text: "空闲", cls: "is-idle", title: "" };
+}
+
+// ───────────────────────────────────────────────────────────── app state
+const S = {
+  nodes: new Map(),
+  jobs: new Map(),
+  wire: [],
+  demo: false,
+  interval: 1,
+  view: "overview",
+  detailNode: null,
+  detailHoverX: null,
+  detailCoreGeom: null,
+  selJob: null,
+  logOffset: 0,
+  logTimer: null,
+  ws: null,
+};
+
+// ───────────────────────────────────────────────────────────── GPU tile component
+function makeGpuTileDom() {
+  const label = h("span", { class: "gpu-label" });
+  const util = h("span", { class: "gpu-util", text: "–" });
+  const barFill = h("div", { class: "bar-fill" });
+  const memK = h("span", { class: "gpu-mem-k" });
+  const memV = h("span", { class: "gpu-mem-v" });
+  const meta = h("span", { class: "gpu-meta" });
+  const badge = h("span", { class: "tile-badge" });
+
+  const root = h(
+    "div",
+    { class: "gpu-tile" },
+    h("div", { class: "gpu-top" }, label, util),
+    h("div", { class: "bar-track" }, barFill),
+    h("div", { class: "gpu-mem" }, memK, memV),
+    h("div", { class: "gpu-bottom" }, meta, badge),
+  );
+  return { root, label, util, barFill, memK, memV, meta, badge };
+}
+
+function updateGpuTileDom(dom, g, opts) {
+  const { single, hostMemTotal, agpuCores } = opts;
+  const u = g.util ?? 0;
+  const vpct = gpuVramPct(g, hostMemTotal);
+  const barPct = vpct != null ? vpct : u;
+  const isHot = (g.temp ?? 0) >= 82 || u >= 88;
+  const isBusy = !isHot && (u >= 50 || (vpct ?? 0) >= 65);
+
+  dom.root.className = `gpu-tile${isHot ? " is-hot" : isBusy ? " is-busy" : ""}`;
+  const model = shortGpu(g.name);
+  if (g.unified) {
+    dom.label.textContent = model.includes("GPU") ? model : `${model} · GPU`;
+  } else if (single) {
+    dom.label.textContent = `${model} · GPU ${g.index}`;
+  } else {
+    dom.label.textContent = `GPU ${g.index}`;
+  }
+  dom.label.title = g.name || "";
+
+  dom.util.textContent = g.util != null ? `${fmtNum(g.util)}%` : "–";
+  dom.util.className = `gpu-util ${utilLevelClass(u)}`;
+
+  dom.barFill.style.width = `${Math.max(0, Math.min(100, barPct)).toFixed(1)}%`;
+  dom.barFill.className = `bar-fill ${barLevelClass(barPct)}`;
+
+  if (g.unified) {
+    dom.memK.textContent = vpct != null ? `统一内存 ${Math.round(vpct)}%` : "统一内存";
+    dom.memV.textContent = hostMemTotal
+      ? `${fmtBytes(g.mem_used)} / ${fmtGB(hostMemTotal, 0)} GB`
+      : fmtBytes(g.mem_used);
+  } else if (g.mem_total) {
+    dom.memK.textContent = `显存 ${Math.round(vpct ?? 0)}%`;
+    dom.memV.textContent = `${fmtGB(g.mem_used, 1)} / ${fmtGB(g.mem_total, 0)} G`;
+  } else {
+    dom.memK.textContent = "显存";
+    dom.memV.textContent = "–";
+  }
+
+  const parts = [];
+  if (g.temp != null) parts.push(`${fmtNum(g.temp)}°C`);
+  if (g.power != null) parts.push(`${fmtNum(g.power)}W`);
+  if (!parts.length) {
+    if (g.unified) parts.push(agpuCores ? `${agpuCores} 核 GPU` : "Apple Silicon");
+    else parts.push(model);
+  }
+  dom.meta.textContent = parts.join(" · ");
+  dom.meta.className = `gpu-meta${(g.temp ?? 0) >= 82 ? " is-hot-temp" : ""}`;
+
+  const b = gpuTileBadge(g, vpct);
+  dom.badge.textContent = b.text;
+  dom.badge.className = `tile-badge ${b.cls}`;
+  dom.badge.title = b.title || "";
+}
+
+function makeSpecMatrixDom() {
+  const fields = ["model", "os", "cpu", "mem", "net", "rtt"];
+  const labels = { model: "型号", os: "系统", cpu: "CPU", mem: "内存", net: "网络", rtt: "延迟" };
+  const map = {};
+  const root = h("div", { class: "spec-matrix" });
+  for (const k of fields) {
+    const val = h("span", { class: "spec-v", text: "–" });
+    map[k] = val;
+    root.append(h("div", { class: "spec-item" }, h("span", { class: "spec-k", text: labels[k] }), val));
+  }
+  return { root, map };
+}
+
+function updateSpecMatrixDom(sm, hd, latest) {
+  const f = hd.facts || {};
+  const cpuModel = shortCpu(f.cpu);
+  sm.map.model.textContent = cpuModel;
+  sm.map.model.title = f.cpu || "";
+
+  const osTxt = shortOs(f.os || hd.os);
+  sm.map.os.textContent = osTxt;
+  sm.map.os.title = f.os || hd.os || "";
+
+  const cpuPct = latest?.cpu?.total;
+  const threads = f.threads || latest?.cpu?.cores?.length;
+  sm.map.cpu.textContent =
+    cpuPct != null ? `${fmtNum(cpuPct)}%${threads ? ` · ${threads}核` : ""}` : threads ? `${threads}核` : "–";
+
+  const m = latest?.mem;
+  sm.map.mem.textContent = m
+    ? `${fmtGB(m.used, 1)} / ${fmtGB(m.total, 0)} GB`
+    : f.mem_total
+      ? fmtBytes(f.mem_total)
+      : "–";
+
+  const net = latest?.net;
+  sm.map.net.textContent = net ? `↓${fmtCompactRate(net.rx)} ↑${fmtCompactRate(net.tx)}` : "–";
+  sm.map.net.title = net ? `下载 ${fmtRate(net.rx)} / 上传 ${fmtRate(net.tx)}` : "";
+
+  if (hd.kind === "local") {
+    sm.map.rtt.textContent = "本机直连";
+  } else if (hd.rtt_ms != null) {
+    sm.map.rtt.textContent = `${fmtNum(hd.rtt_ms, 1)} ms`;
+  } else {
+    sm.map.rtt.textContent = "–";
+  }
+}
+
+// ───────────────────────────────────────────────────────────── NodeCard
+class NodeCard {
   constructor(header) {
     this.el = $("#tpl-node").content.firstElementChild.cloneNode(true);
     this.hist = [];
     this.latest = null;
-    this.hoverX = null;
-    this.gpuEls = new Map();
+    this.mode = null;
+    this.parts = null;
+    this.dirty = false;
+
     const q = (s) => this.el.querySelector(s);
     this.r = {
-      statusText: q(".status-text"), name: q(".node-name"), os: q(".s-os"), addr: q(".s-addr"), cpu: q(".s-cpu"),
-      mem: q(".s-mem"), net: q(".s-net"), rtt: q(".s-rtt"), tags: q(".tags"), reconnect: q(".reconnect"),
-      scope: q(".scope-canvas"), scopeBox: q(".scope"), nosig: q(".nosignal"), nosigMsg: q(".nosignal-msg"), tip: q(".tip"),
-      coresRow: q(".cores-row"), coresLabel: q(".cores-label"), cores: q(".cores-canvas"),
-      gpuList: q(".gpu-list"), cpuVal: q(".m-cpu b"), cpuSub: q(".m-cpu .m-sub"), memVal: q(".m-mem b"), memSub: q(".m-mem .m-sub"),
+      title: q(".node-title"),
+      tags: q(".node-tags"),
+      avail: q(".avail-pill"),
+      reconnect: q(".card-reconnect"),
+      body: q(".card-body"),
+      fCpu: q(".f-cpu b"),
+      fMem: q(".f-mem b"),
+      fFree: q(".f-free"),
+      runBtn: q(".card-run"),
+      detailBtn: q(".card-detail"),
     };
-    this.r.reconnect.addEventListener("click", () => api(`/api/nodes/${encodeURIComponent(this.h.name)}/reconnect`, { method: "POST" }));
-    const sc = this.r.scope;
-    sc.addEventListener("pointermove", (e) => { this.hoverX = e.offsetX; this.drawScope(); });
-    sc.addEventListener("pointerleave", () => { this.hoverX = null; this.r.tip.hidden = true; this.drawScope(); });
-    this.r.cores.addEventListener("pointermove", (e) => this.coreTitle(e));
-    new ResizeObserver(() => { this.drawScope(); this.drawCores(); }).observe(this.r.scopeBox);
+
+    this.el.addEventListener("click", () => openDetail(this.h.name));
+    this.el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openDetail(this.h.name);
+      }
+    });
+    this.r.detailBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openDetail(this.h.name);
+    });
+    this.r.runBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      jumpToRun(this.h.name);
+    });
+    this.r.reconnect.addEventListener("click", (e) => {
+      e.stopPropagation();
+      api(`/api/nodes/${encodeURIComponent(this.h.name)}/reconnect`, { method: "POST" }).catch(() => {});
+    });
+
     this.setHeader(header);
   }
 
   setHeader(hd) {
     this.h = hd;
-    const f = hd.facts || {};
     this.el.dataset.status = hd.status;
-    const since = Math.max(0, Date.now() / 1000 - hd.since);
-    this.r.statusText.textContent = `${STATUS_TEXT[hd.status] || hd.status}${hd.status === "up" ? ` for ${fmtAgo(since)}` : ""}`;
-    this.r.name.textContent = hd.name;
-    this.r.os.textContent = f.os || hd.os || "Not detected yet";
-    this.r.addr.textContent = hd.address;
-    this.r.cpu.textContent = f.cpu ? `${f.cpu}, ${f.threads ?? "?"} threads` : "–";
-    this.r.mem.textContent = f.mem_total ? fmtBytes(f.mem_total) : "–";
-    this.r.tags.replaceChildren(...(hd.tags || []).map((t) => h("span", { text: t })));
-    if (hd.kind === "demo") this.r.tags.append(h("span", { text: "demo" }));
-    const live = hd.status === "up";
-    this.r.nosig.hidden = live || this.hist.length > 0 && hd.status !== "down";
-    this.r.nosigMsg.textContent = hd.status === "down" ? (hd.error || "Connection lost") : hd.status === "connecting" ? "Opening SSH session and starting the probe" : "";
-    this.r.scope.setAttribute("aria-label", `${hd.name}: utilisation traces for the last five minutes`);
-    if (hd.rtt_ms != null) this.r.rtt.textContent = `${fmtNum(hd.rtt_ms, 1)} ms round trip`;
+    this.r.title.textContent = hd.name;
+
+    const chips = [];
+    if (hd.kind === "local") chips.push("本机");
+    else if (hd.kind === "demo") chips.push("演示");
+    for (const t of hd.tags || []) {
+      if (chips.length < 3 && !chips.includes(t)) chips.push(t);
+    }
+    this.r.tags.replaceChildren(...chips.map((t) => h("span", { class: "tag-chip", text: t })));
+
+    this.r.reconnect.hidden = hd.status !== "down";
+    this.r.runBtn.hidden = hd.status !== "up" || hd.kind === "demo";
+    this.dirty = true;
   }
 
   addSnap(s, rtt) {
@@ -143,365 +441,802 @@ class NodeView {
     this.dirty = true;
   }
 
-  series() {
-    const out = [];
-    const L = this.latest;
-    if (!L && !this.hist.length) return out;
-    const gpus = (L?.gpus || []);
-    const multi = gpus.length > 1;
-    gpus.forEach((g, i) => out.push({
-      key: `g${i}`, name: multi ? `GPU${g.index}` : "GPU", color: C.gpu, dash: i === 0 ? [] : [9, 3, 2, 3],
-      val: (s) => s.gpus?.[i]?.util,
-    }));
-    if (gpus.some((g) => !g.unified && g.mem_total)) out.push({
-      key: "vram", name: "VRAM", color: C.vram, dash: [6, 4], val: (s) => {
-        const gs = (s.gpus || []).filter((g) => !g.unified && g.mem_total);
-        const tot = gs.reduce((a, g) => a + g.mem_total, 0);
-        return tot ? 100 * gs.reduce((a, g) => a + g.mem_used, 0) / tot : null;
-      },
-    });
-    out.push({ key: "cpu", name: "CPU", color: C.cpu, dash: [], val: (s) => s.cpu?.total });
-    out.push({ key: "mem", name: "MEM", color: C.mem, dash: [2, 3], val: (s) => (s.mem?.total ? 100 * s.mem.used / s.mem.total : null) });
-    return out;
-  }
+  ensureMode(mode, gpuCount = 0) {
+    if (this.mode === mode) return;
+    this.mode = mode;
+    this.r.body.replaceChildren();
 
-  drawScope() {
-    const cv = this.r.scope, ctx = cv.getContext("2d");
-    const W = cv.clientWidth, H = cv.clientHeight, dpr = devicePixelRatio || 1;
-    if (!W || !H) return;
-    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, W, H);
-    const x0 = 34, x1 = W - 62, y0 = 12, y1 = H - 20;
-    const span = HIST * S.interval, now = Date.now() / 1000;
-    const X = (t) => x1 - ((now - t) / span) * (x1 - x0);
-    const Y = (v) => y1 - (Math.max(0, Math.min(100, v)) / 100) * (y1 - y0);
-
-    // graticule: 10 × 4 divisions, minor ticks on the centre lines (scope convention)
-    ctx.lineWidth = 1;
-    for (let i = 0; i <= 10; i++) {
-      const x = Math.round(x0 + (i / 10) * (x1 - x0)) + 0.5;
-      ctx.strokeStyle = i === 0 || i === 10 ? C.gridMajor : C.grid;
-      ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1); ctx.stroke();
-    }
-    for (let j = 0; j <= 4; j++) {
-      const y = Math.round(y0 + (j / 4) * (y1 - y0)) + 0.5;
-      ctx.strokeStyle = j === 0 || j === 4 ? C.gridMajor : C.grid;
-      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
-    }
-    ctx.strokeStyle = C.gridMajor;
-    const ym = Math.round((y0 + y1) / 2) + 0.5;
-    for (let i = 0; i <= 50; i++) {
-      const x = Math.round(x0 + (i / 50) * (x1 - x0)) + 0.5;
-      ctx.beginPath(); ctx.moveTo(x, ym - 2); ctx.lineTo(x, ym + 2); ctx.stroke();
-    }
-    ctx.fillStyle = C.ink2;
-    ctx.font = `500 11px ${FONT_TEXT}`;
-    ctx.textAlign = "right"; ctx.textBaseline = "middle";
-    ctx.fillText("100%", x0 - 5, y0); ctx.fillText("50", x0 - 5, (y0 + y1) / 2); ctx.fillText("0", x0 - 5, y1);
-    ctx.textBaseline = "alphabetic";
-    ctx.textAlign = "left"; ctx.fillText(`−${fmtAgo(span)}`, x0, H - 5);
-    ctx.textAlign = "right"; ctx.fillText("now", x1, H - 5);
-    ctx.textAlign = "center"; ctx.fillText(`${fmtAgo(span / 10)} per division`, (x0 + x1) / 2, H - 5);
-
-    const ser = this.series();
-    const gapLimit = Math.max(4, S.interval * 4 + 2);
-    ctx.save();
-    ctx.beginPath(); ctx.rect(x0, y0 - 2, x1 - x0, y1 - y0 + 4); ctx.clip();
-    ctx.lineJoin = "round"; ctx.lineCap = "round";
-    const ends = [];
-    for (const s of ser) {
-      ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.setLineDash(s.dash);
-      ctx.shadowColor = s.color; ctx.shadowBlur = 9;  // holographic glow
-      ctx.beginPath();
-      let prevT = null, started = false, last = null;
-      for (const snap of this.hist) {
-        const v = s.val(snap), t = snap.rt ?? snap.t;
-        if (v == null) { started = false; continue; }
-        if (!started || prevT == null || t - prevT > gapLimit) ctx.moveTo(X(t), Y(v)); else ctx.lineTo(X(t), Y(v));
-        started = true; prevT = t; last = v;
+    if (mode === "placeholder") {
+      const msg = h("span", { class: "node-placeholder-msg" });
+      this.r.body.append(h("div", { class: "node-placeholder" }, msg));
+      this.parts = { msg };
+    } else if (mode.startsWith("multi:")) {
+      const grid = h("div", { class: "gpu-grid" });
+      const tiles = [];
+      for (let i = 0; i < gpuCount; i++) {
+        const t = makeGpuTileDom();
+        tiles.push(t);
+        grid.append(t.root);
       }
-      ctx.stroke();
-      if (last != null) ends.push({ s, y: Y(last) });
+      this.r.body.append(grid);
+      this.parts = { tiles };
+    } else if (mode === "single") {
+      const tile = makeGpuTileDom();
+      const spec = makeSpecMatrixDom();
+      this.r.body.append(h("div", { class: "split-panel" }, tile.root, spec.root));
+      this.parts = { tile, spec };
+    } else if (mode === "cpu-only") {
+      const tile = makeGpuTileDom();
+      const spec = makeSpecMatrixDom();
+      this.r.body.append(h("div", { class: "split-panel" }, tile.root, spec.root));
+      this.parts = { tile, spec };
     }
-    ctx.restore();
-    ctx.setLineDash([]);
-
-    // direct labels at the trace ends, nudged apart so they never collide
-    ends.sort((a, b) => a.y - b.y);
-    for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 13) ends[i].y = ends[i - 1].y + 13;
-    const over = ends.length ? ends[ends.length - 1].y - (y1 + 2) : 0;
-    if (over > 0) ends.forEach((e) => { e.y -= over; });
-    ctx.font = `600 12px ${FONT_TEXT}`; ctx.textAlign = "left"; ctx.textBaseline = "middle";
-    for (const e of ends) {
-      ctx.strokeStyle = e.s.color; ctx.lineWidth = 2; ctx.setLineDash(e.s.dash);
-      ctx.beginPath(); ctx.moveTo(x1 + 5, e.y); ctx.lineTo(x1 + 19, e.y); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = C.ink; ctx.fillText(e.s.name, x1 + 23, e.y);
-    }
-
-    // hover: crosshair + tooltip with every channel at that instant
-    const tip = this.r.tip;
-    if (this.hoverX == null || this.hoverX < x0 || this.hoverX > x1 || !this.hist.length) { tip.hidden = true; return; }
-    const tAt = now - ((x1 - this.hoverX) / (x1 - x0)) * span;
-    let best = null;
-    for (const snap of this.hist) { const t = snap.rt ?? snap.t; if (!best || Math.abs(t - tAt) < Math.abs((best.rt ?? best.t) - tAt)) best = snap; }
-    if (!best || Math.abs((best.rt ?? best.t) - tAt) > gapLimit) { tip.hidden = true; return; }
-    const bx = Math.round(X(best.rt ?? best.t)) + 0.5;
-    ctx.strokeStyle = C.ink2; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(bx, y0); ctx.lineTo(bx, y1); ctx.stroke();
-    const rows = ser.map((s) => {
-      const v = s.val(best);
-      return h("div", {}, h("i", { class: `chip ch-${s.key.startsWith("g") ? "gpu" : s.key}` }), s.name, h("b", { text: v == null ? "–" : `${fmtNum(v)}%` }));
-    });
-    tip.replaceChildren(h("div", { class: "tip-t", text: `${hhmmss(best.rt ?? best.t)}, ${fmtAgo(now - (best.rt ?? best.t))} ago` }), ...rows);
-    tip.hidden = false;
-    const tw = tip.offsetWidth;
-    tip.style.left = `${bx + 12 + tw > W ? bx - 12 - tw : bx + 12}px`;
-  }
-
-  drawCores() {
-    const cores = this.latest?.cpu?.cores || [];
-    const os = this.h.facts?.os_family || this.h.os;
-    if (!cores.length) {
-      this.r.coresRow.hidden = this.h.status !== "up" || os !== "darwin";
-      this.r.coresLabel.textContent = "macOS reports total CPU only, so there is no per-core view";
-      this.r.cores.parentElement.hidden = true;
-      return;
-    }
-    this.r.coresRow.hidden = false;
-    this.r.cores.parentElement.hidden = false;
-    this.r.coresLabel.textContent = `Per-core load, ${cores.length} threads`;
-    const cv = this.r.cores, ctx = cv.getContext("2d");
-    const W = cv.clientWidth, H = cv.clientHeight, dpr = devicePixelRatio || 1;
-    if (!W || !H) return;
-    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, W, H);
-    const pad = 6, segs = 8, gap = 2;
-    const colW = (W - 2 * pad) / cores.length;
-    const segH = (H - 2 * pad - (segs - 1) * gap) / segs;
-    this.coreGeom = { pad, colW };
-    cores.forEach((p, i) => {
-      const lit = Math.round((p / 100) * segs);
-      const x = pad + i * colW + gap / 2, w = Math.max(1, colW - gap);
-      for (let k = 0; k < segs; k++) {
-        const y = H - pad - (k + 1) * segH - k * gap;
-        ctx.fillStyle = k < lit ? C.cpu : C.grid;
-        ctx.shadowColor = C.cpu; ctx.shadowBlur = k < lit ? 5 : 0;
-        ctx.fillRect(x, y, w, segH);
-      }
-    });
-  }
-
-  coreTitle(e) {
-    const cores = this.latest?.cpu?.cores || [];
-    if (!cores.length || !this.coreGeom) return;
-    const i = Math.floor((e.offsetX - this.coreGeom.pad) / this.coreGeom.colW);
-    if (i >= 0 && i < cores.length) this.r.cores.title = `Thread ${i}: ${fmtNum(cores[i])}%`;
-  }
-
-  renderReadouts() {
-    const L = this.latest;
-    const gpus = L?.gpus || [];
-    const factsGpus = this.h.facts?.gpus || [];
-    if (!gpus.length) {
-      this.gpuEls.clear();
-      const msg = factsGpus.length ? "GPU telemetry unavailable" : "No GPU reported";
-      this.r.gpuList.replaceChildren(h("p", { class: "empty-gpu", text: L ? msg : "" }));
-    } else {
-      if (this.gpuEls.size !== gpus.length) { this.gpuEls.clear(); this.r.gpuList.replaceChildren(); }
-      gpus.forEach((g, i) => {
-        let el = this.gpuEls.get(i);
-        if (!el) {
-          const rg = makeRing();
-          el = {
-            root: h("div", { class: "gpu" }), ring: rg, big: h("b"), tag: h("span"),
-            head: h("div", { class: "gpu-head" }), name: h("span"), temp: h("span"),
-            vtext: h("span"), stats: h("div", { class: "gpu-stats" }), proc: h("div", { class: "gpu-proc" }),
-          };
-          el.head.append(el.name, el.temp);
-          const center = h("div", { class: "ring-center" }, el.big, el.tag);
-          const info = h("div", { class: "gpu-info" }, el.head, h("div", { class: "vram" }, h("i", { class: "chip ch-vram" }), el.vtext), el.stats, el.proc);
-          el.root.append(h("div", { class: "ring-wrap" }, rg.svg, center), info);
-          this.gpuEls.set(i, el);
-          this.r.gpuList.append(el.root);
-        }
-        el.name.textContent = g.unified ? g.name : shortGpu(g.name);
-        el.tag.textContent = g.unified ? "GPU load" : `GPU${g.index} load`;
-        el.temp.textContent = g.temp != null ? `${fmtNum(g.temp)} °C` : "";
-        el.root.classList.toggle("hot", (g.temp ?? 0) >= 83);
-        el.big.replaceChildren(fmtNum(g.util), h("small", { text: "%" }));
-        const vpct = !g.unified && g.mem_total ? (100 * g.mem_used) / g.mem_total : null;
-        el.ring.set(g.util ?? 0, vpct);
-        el.vtext.textContent = g.unified
-          ? `Unified memory in use ${fmtBytes(g.mem_used)}`
-          : `VRAM ${fmtGB(g.mem_used)} / ${fmtGB(g.mem_total)} GB`;
-        el.vtext.parentElement.title = g.unified ? "" : "Inner ring of the gauge";
-        const st = [];
-        if (g.power != null) st.push(["Power", `${fmtNum(g.power)} W`]);
-        if (g.power_limit != null) st.push(["Cap", `${fmtNum(g.power_limit)} W`]);
-        if (g.fan != null) st.push(["Fan", `${fmtNum(g.fan)}%`]);
-        if (g.clock != null) st.push(["SM", `${fmtNum(g.clock)} MHz`]);
-        el.stats.replaceChildren(...st.map(([k, v]) => h("span", {}, h("em", { text: k }), v)));
-        el.stats.hidden = !st.length;
-        const p = (g.procs || []).slice().sort((a, b) => (b.mem || 0) - (a.mem || 0));
-        el.proc.textContent = p.length ? `${p[0].name}${p[0].mem != null ? `, ${fmtBytes(p[0].mem)}` : ""}, pid ${p[0].pid}${p.length > 1 ? ` (+${p.length - 1} more)` : ""}` : (g.unified ? "" : "No compute processes");
-      });
-    }
-    const cpu = L?.cpu?.total;
-    this.r.cpuVal.textContent = fmtNum(cpu);
-    this.r.cpuSub.textContent = L?.load ? `Load ${L.load.map((x) => fmtNum(x, 2)).join("  ")}` : "";
-    const m = L?.mem;
-    this.r.memVal.textContent = m ? fmtGB(m.used) : "–";
-    this.r.memVal.nextSibling ? (this.r.memVal.nextSibling.textContent = ` / ${m ? fmtGB(m.total, 0) : "–"} GB`) : this.r.memVal.after(` / ${m ? fmtGB(m.total, 0) : "–"} GB`);
-    this.r.memSub.textContent = m && m.swap_total ? `Swap ${fmtBytes(m.swap_used)} of ${fmtBytes(m.swap_total)}` : "";
-    this.r.net.textContent = L?.net ? `In ${fmtRate(L.net.rx)}, out ${fmtRate(L.net.tx)}` : "–";
-    if (this.h.rtt_ms != null) this.r.rtt.textContent = `${fmtNum(this.h.rtt_ms, 1)} ms round trip`;
   }
 
   render() {
-    this.renderReadouts();
-    this.drawCores();
     this.dirty = false;
+    const hd = this.h;
+    const L = this.latest;
+
+    // Availability pill
+    const pill = computeAvailPill(hd, L);
+    this.r.avail.textContent = pill.text;
+    this.r.avail.className = `avail-pill ${pill.cls}`;
+
+    // Body
+    if (hd.status !== "up" && !L) {
+      this.ensureMode("placeholder");
+      this.parts.msg.textContent =
+        hd.status === "down"
+          ? hd.error || "连接已断开，请检查网络或 SSH 配置"
+          : hd.status === "connecting"
+            ? "正在建立 SSH 连接并启动实时采样..."
+            : hd.status === "disabled"
+              ? "该节点已停用"
+              : "等待连接中...";
+    } else {
+      const gpus = L?.gpus || [];
+      const hostMemTotal = L?.mem?.total || hd.facts?.mem_total || 0;
+      if (gpus.length >= 2) {
+        this.ensureMode(`multi:${gpus.length}`, gpus.length);
+        gpus.forEach((g, i) => {
+          updateGpuTileDom(this.parts.tiles[i], g, {
+            single: false,
+            hostMemTotal,
+            agpuCores: hd.facts?.agpu_cores,
+          });
+        });
+      } else if (gpus.length === 1) {
+        this.ensureMode("single");
+        updateGpuTileDom(this.parts.tile, gpus[0], {
+          single: true,
+          hostMemTotal,
+          agpuCores: hd.facts?.agpu_cores,
+        });
+        updateSpecMatrixDom(this.parts.spec, hd, L);
+      } else {
+        this.ensureMode("cpu-only");
+        const cpu = L?.cpu?.total;
+        const threads = hd.facts?.threads || L?.cpu?.cores?.length;
+        const t = this.parts.tile;
+        const u = cpu ?? 0;
+        t.root.className = `gpu-tile${u >= 88 ? " is-hot" : u >= 60 ? " is-busy" : ""}`;
+        t.label.textContent = "CPU 处理器";
+        t.util.textContent = cpu != null ? `${fmtNum(cpu)}%` : "–";
+        t.util.className = `gpu-util ${utilLevelClass(u)}`;
+        t.barFill.style.width = `${Math.max(0, Math.min(100, u)).toFixed(1)}%`;
+        t.barFill.className = `bar-fill ${barLevelClass(u)}`;
+        t.memK.textContent = threads ? `${threads} 线程` : "处理器";
+        t.memV.textContent = L?.load ? `负载 ${fmtNum(L.load[0], 2)}` : "无独立 GPU";
+        t.meta.textContent = hd.address;
+        t.meta.className = "gpu-meta";
+        t.badge.textContent = u >= 75 ? "高负载" : u >= 25 ? "运行中" : "空闲";
+        t.badge.className = `tile-badge ${u >= 25 ? "is-active" : "is-idle"}`;
+        updateSpecMatrixDom(this.parts.spec, hd, L);
+      }
+    }
+
+    // Footer summary: CPU X% · 内存 Y% / 剩 Z GB
+    const cpu = L?.cpu?.total;
+    this.r.fCpu.textContent = cpu != null ? `${fmtNum(cpu)}%` : "–";
+    const m = L?.mem;
+    if (m && m.total) {
+      const mpct = Math.round((100 * m.used) / m.total);
+      const free = Math.max(0, m.total - m.used);
+      this.r.fMem.textContent = `${mpct}%`;
+      this.r.fFree.textContent = `/ 剩 ${fmtGB(free, free >= 10 * GiB ? 0 : 1)} GB`;
+      this.r.fFree.hidden = false;
+    } else {
+      this.r.fMem.textContent = "–";
+      this.r.fFree.hidden = true;
+    }
   }
 }
 
-// ───────────────────────────────────────────── rack management
+// ───────────────────────────────────────────────────────────── rack & fleet totals
 function upsertNode(header, history) {
-  let v = S.nodes.get(header.name);
-  if (!v) {
-    v = new NodeView(header);
-    S.nodes.set(header.name, v);
-    $("#rack").append(v.el);
+  let card = S.nodes.get(header.name);
+  if (!card) {
+    card = new NodeCard(header);
+    S.nodes.set(header.name, card);
+    $("#rack").append(card.el);
   } else {
-    v.setHeader({ ...v.h, ...header });
+    card.setHeader({ ...card.h, ...header });
   }
-  if (history) { v.hist = history.slice(-HIST); v.latest = v.hist[v.hist.length - 1] || header.latest || null; }
-  v.setHeader(v.h);
-  v.render();
-  v.drawScope();
-  refreshNodeSelect();
-  renderEmpty();
+  if (history) {
+    card.hist = history.slice(-HIST);
+    card.latest = card.hist[card.hist.length - 1] || header.latest || null;
+  }
+  card.render();
+  refreshNodeSelects();
+  renderEmptyHint();
+  if (S.detailNode === header.name) renderDetailDrawer();
 }
 
-function renderEmpty() {
-  let e = $("#empty-rack");
-  const real = [...S.nodes.values()].filter((n) => n.h.kind !== "local");
-  if (real.length || S.demo) { e?.remove(); return; }
-  if (!e) {
-    e = h("div", { class: "unit", id: "empty-rack" }, h("div", { class: "ear" }),
-      h("div", { class: "face empty-rack" },
-        h("p", {}, "Only this Mac is in the rack. Add a machine from a terminal, and it appears here within seconds:"),
-        h("p", { style: "margin-top:8px" }, h("code", { text: "rigdeck node add desk --host 192.168.1.20 --user you" })),
-        h("p", { style: "margin-top:8px" }, "It asks the password once, installs a dedicated key, and never stores the password.")),
-      h("div", { class: "ear" }));
-    $("#rack").append(e);
-  }
+function renderEmptyHint() {
+  const realRemote = [...S.nodes.values()].filter((n) => n.h.kind !== "local");
+  $("#empty-rack").hidden = realRemote.length > 0 || S.demo;
 }
 
 function renderTotals() {
-  let up = 0, total = 0, gpus = 0, vu = 0, vt = 0, pw = 0, hasPw = false, thr = 0, busy = 0;
-  for (const v of S.nodes.values()) {
-    if (v.h.status === "disabled") continue;
+  let up = 0;
+  let total = 0;
+  let gpus = 0;
+  let vu = 0;
+  let vt = 0;
+  let pw = 0;
+  let hasPw = false;
+
+  for (const c of S.nodes.values()) {
+    if (c.h.status === "disabled") continue;
     total++;
-    if (v.h.status !== "up") continue;
+    if (c.h.status !== "up") continue;
     up++;
-    const L = v.latest;
-    const t = v.h.facts?.threads || L?.cpu?.cores?.length || 0;
-    thr += t;
-    if (L?.cpu?.total != null) busy += (L.cpu.total / 100) * t;
-    for (const g of L?.gpus || []) {
+    for (const g of c.latest?.gpus || []) {
       if (g.unified) continue;
-      gpus++; vu += g.mem_used || 0; vt += g.mem_total || 0;
-      if (g.power != null) { pw += g.power; hasPw = true; }
+      gpus++;
+      vu += g.mem_used || 0;
+      vt += g.mem_total || 0;
+      if (g.power != null) {
+        pw += g.power;
+        hasPw = true;
+      }
     }
   }
-  $("#t-nodes").replaceChildren(`${up}`, h("small", { text: `of ${total}` }));
+
+  $("#t-nodes").replaceChildren(`${up}`, h("small", { text: `/${total}` }));
   $("#t-gpus").textContent = `${gpus}`;
-  $("#t-vram").replaceChildren(vt ? `${fmtGB(vu)}` : "–", h("small", { text: vt ? `of ${fmtGB(vt)} GB` : "" }));
-  $("#t-power").replaceChildren(hasPw ? `${Math.round(pw)}` : "–", h("small", { text: hasPw ? "W" : "" }));
-  $("#t-threads").replaceChildren(`${thr}`, h("small", { text: thr ? `${Math.round((100 * busy) / thr)}% busy` : "" }));
+  $("#fp-gpus").hidden = gpus === 0;
+
+  if (vt > 0) {
+    $("#fp-vram").hidden = false;
+    $("#t-vram").replaceChildren(`${fmtGB(vu, 1)}`, h("small", { text: `/ ${fmtGB(vt, 0)} GB` }));
+  } else {
+    $("#fp-vram").hidden = true;
+  }
+
+  if (hasPw) {
+    $("#fp-power").hidden = false;
+    $("#t-power").replaceChildren(`${Math.round(pw)}`, h("small", { text: "W" }));
+  } else {
+    $("#fp-power").hidden = true;
+  }
 }
 
-// ───────────────────────────────────────────── jobs
+// ───────────────────────────────────────────────────────────── views & navigation
+function setView(name) {
+  S.view = name;
+  $("#view-overview").hidden = name !== "overview";
+  $("#view-jobs").hidden = name !== "jobs";
+  for (const btn of document.querySelectorAll(".nav-tab")) {
+    const active = btn.dataset.view === name;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+}
+
+for (const btn of document.querySelectorAll(".nav-tab")) {
+  btn.addEventListener("click", () => setView(btn.dataset.view));
+}
+
+function jumpToRun(nodeName) {
+  closeOverlays();
+  setView("jobs");
+  refreshNodeSelects();
+  if (nodeName) {
+    const sel = $("#j-node");
+    if ([...sel.options].some((o) => o.value === nodeName)) sel.value = nodeName;
+  }
+  $("#j-cmd").focus();
+}
+
+$("#btn-quick-run").addEventListener("click", () => jumpToRun(null));
+
+// ───────────────────────────────────────────────────────────── Device Detail Drawer
+function openDetail(name) {
+  if (!S.nodes.has(name)) return;
+  S.detailNode = name;
+  S.detailHoverX = null;
+  $("#detail-overlay").hidden = false;
+  renderDetailDrawer();
+  drawDetailScope();
+  drawDetailCores();
+}
+
+function closeOverlays() {
+  $("#detail-overlay").hidden = true;
+  $("#wire-overlay").hidden = true;
+  $("#add-overlay").hidden = true;
+  S.detailNode = null;
+}
+
+$("#detail-close").addEventListener("click", closeOverlays);
+$("#wire-close").addEventListener("click", closeOverlays);
+$("#add-close").addEventListener("click", closeOverlays);
+$("#add-cancel").addEventListener("click", closeOverlays);
+
+for (const ov of ["#detail-overlay", "#wire-overlay", "#add-overlay"]) {
+  $(ov).addEventListener("click", (e) => {
+    if (e.target === $(ov)) closeOverlays();
+  });
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeOverlays();
+});
+
+$("#btn-wire").addEventListener("click", () => {
+  closeOverlays();
+  $("#wire-overlay").hidden = false;
+  const list = $("#wire");
+  list.scrollTop = list.scrollHeight;
+});
+
+function openAddModal() {
+  closeOverlays();
+  refreshJumpSelect();
+  $("#a-result").hidden = true;
+  $("#add-overlay").hidden = false;
+  $("#a-name").focus();
+}
+
+$("#btn-add-node").addEventListener("click", openAddModal);
+$("#empty-add-btn").addEventListener("click", openAddModal);
+
+$("#d-run").addEventListener("click", () => {
+  if (S.detailNode) jumpToRun(S.detailNode);
+});
+
+$("#d-reconnect").addEventListener("click", () => {
+  if (!S.detailNode) return;
+  api(`/api/nodes/${encodeURIComponent(S.detailNode)}/reconnect`, { method: "POST" }).catch(() => {});
+});
+
+$("#d-remove").addEventListener("click", async () => {
+  const name = S.detailNode;
+  if (!name) return;
+  if (!confirm(`确定要移除设备「${name}」吗？\n这只会将其从本地清单移除，不会影响设备上的文件或已运行任务。`)) return;
+  try {
+    await api(`/api/nodes/${encodeURIComponent(name)}`, { method: "DELETE" });
+    closeOverlays();
+  } catch (e) {
+    alert(`移除失败：${e.message}`);
+  }
+});
+
+function detailSeries(card) {
+  const out = [];
+  const L = card.latest;
+  if (!L && !card.hist.length) return out;
+  const gpus = L?.gpus || [];
+  const multi = gpus.length > 1;
+  gpus.forEach((g, i) => {
+    out.push({
+      key: `g${i}`,
+      name: multi ? `GPU ${g.index}` : "GPU",
+      color: COLORS.gpu,
+      dash: i === 0 ? [] : [5, 3],
+      val: (s) => s.gpus?.[i]?.util,
+    });
+  });
+  if (gpus.some((g) => !g.unified && g.mem_total)) {
+    out.push({
+      key: "vram",
+      name: "显存",
+      color: COLORS.vram,
+      dash: [5, 4],
+      val: (s) => {
+        const gs = (s.gpus || []).filter((g) => !g.unified && g.mem_total);
+        const tot = gs.reduce((a, g) => a + g.mem_total, 0);
+        return tot ? (100 * gs.reduce((a, g) => a + g.mem_used, 0)) / tot : null;
+      },
+    });
+  }
+  out.push({ key: "cpu", name: "CPU", color: COLORS.cpu, dash: [], val: (s) => s.cpu?.total });
+  out.push({
+    key: "mem",
+    name: "内存",
+    color: COLORS.mem,
+    dash: [3, 3],
+    val: (s) => (s.mem?.total ? (100 * s.mem.used) / s.mem.total : null),
+  });
+  return out;
+}
+
+function renderDetailDrawer() {
+  const name = S.detailNode;
+  if (!name || $("#detail-overlay").hidden) return;
+  const card = S.nodes.get(name);
+  if (!card) {
+    closeOverlays();
+    return;
+  }
+
+  const hd = card.h;
+  const f = hd.facts || {};
+  const L = card.latest;
+
+  $("#d-name").textContent = hd.name;
+  $("#d-dot").className = `dot is-${hd.status}`;
+  const statusStr = NODE_STATUS_ZH[hd.status] || hd.status;
+  const since = Math.max(0, Date.now() / 1000 - hd.since);
+  $("#d-sub").textContent = `${statusStr}${hd.status === "up" ? ` · 已运行 ${fmtDurationZh(since)}` : ""} · ${hd.address}`;
+
+  $("#d-run").disabled = hd.status !== "up" || hd.kind === "demo";
+  $("#d-reconnect").hidden = hd.kind === "demo";
+  $("#d-remove").hidden = hd.kind === "local" || hd.kind === "demo";
+
+  // Chart legend & no-signal overlay
+  const ser = detailSeries(card);
+  $("#d-legend").replaceChildren(
+    ...ser.map((s) =>
+      h("span", { class: "legend-item" }, h("i", { class: "legend-swatch", style: `background:${s.color}` }), s.name),
+    ),
+  );
+  const noSig = hd.status !== "up" && !card.hist.length;
+  $("#d-nosig").hidden = !noSig;
+  if (noSig) {
+    $("#d-nosig-title").textContent = hd.status === "down" ? "设备已离线" : "正在连接设备";
+    $("#d-nosig-msg").textContent = hd.error || "建立连接后将自动绘制近 5 分钟趋势";
+  }
+
+  // GPU detail list
+  const gpus = L?.gpus || [];
+  const hostMemTotal = L?.mem?.total || f.mem_total || 0;
+  const gpuSec = $("#d-gpu-section");
+  const gpuBox = $("#d-gpus");
+  if (!gpus.length) {
+    gpuSec.hidden = true;
+  } else {
+    gpuSec.hidden = false;
+    gpuBox.replaceChildren(
+      ...gpus.map((g) => {
+        const u = g.util ?? 0;
+        const vpct = gpuVramPct(g, hostMemTotal);
+        const barPct = vpct != null ? vpct : u;
+        const metrics = [];
+        if (g.unified) {
+          metrics.push(["统一内存", `${fmtBytes(g.mem_used)}${hostMemTotal ? ` / ${fmtGB(hostMemTotal, 0)} GB` : ""}`]);
+          if (f.agpu_cores) metrics.push(["核心数", `${f.agpu_cores} 核`]);
+        } else {
+          metrics.push(["显存", `${fmtGB(g.mem_used, 1)} / ${fmtGB(g.mem_total, 1)} GB (${Math.round(vpct ?? 0)}%)`]);
+        }
+        if (g.temp != null) metrics.push(["温度", `${fmtNum(g.temp)} °C`]);
+        if (g.power != null) {
+          metrics.push(["功耗", `${fmtNum(g.power)} W${g.power_limit ? ` / ${fmtNum(g.power_limit)} W` : ""}`]);
+        }
+        if (g.fan != null) metrics.push(["风扇", `${fmtNum(g.fan)}%`]);
+        if (g.clock != null) metrics.push(["频率", `${fmtNum(g.clock)} MHz`]);
+        if (g.pstate) metrics.push(["功耗档位", g.pstate]);
+
+        const procs = (g.procs || []).slice().sort((a, b) => (b.mem || 0) - (a.mem || 0));
+        const procEl = procs.length
+          ? h(
+              "div",
+              { class: "dgpu-procs" },
+              ...procs.map((p) =>
+                h(
+                  "div",
+                  { class: "dgpu-proc-row" },
+                  h("span", { text: `${p.name} (PID ${p.pid})` }),
+                  h("span", { text: p.mem != null ? fmtBytes(p.mem) : "–" }),
+                ),
+              ),
+            )
+          : !g.unified
+            ? h("div", { class: "dgpu-procs" }, h("span", { style: "color:var(--text-3)", text: "当前无 GPU 计算进程" }))
+            : null;
+
+        return h(
+          "div",
+          { class: "detail-gpu-card" },
+          h(
+            "div",
+            { class: "dgpu-head" },
+            h("span", { class: "dgpu-name", text: g.unified ? g.name : `GPU ${g.index} · ${shortGpu(g.name)}` }),
+            h("span", { class: `dgpu-util ${utilLevelClass(u)}`, text: g.util != null ? `${fmtNum(g.util)}%` : "–" }),
+          ),
+          h(
+            "div",
+            { class: "bar-track" },
+            h("div", {
+              class: `bar-fill ${barLevelClass(barPct)}`,
+              style: `width:${Math.max(0, Math.min(100, barPct)).toFixed(1)}%`,
+            }),
+          ),
+          h(
+            "div",
+            { class: "dgpu-metrics" },
+            ...metrics.map(([k, v]) => h("div", {}, h("span", { text: k }), h("b", { text: v }))),
+          ),
+          procEl,
+        );
+      }),
+    );
+  }
+
+  // Per-core CPU section
+  const cores = L?.cpu?.cores || [];
+  $("#d-cores-section").hidden = cores.length === 0;
+  if (cores.length) {
+    $("#d-cores-meta").textContent = `${cores.length} 线程 · 总占用 ${fmtNum(L?.cpu?.total)}%`;
+  }
+
+  // System & connection specs
+  const m = L?.mem;
+  const specRows = [
+    ["操作系统", f.os || hd.os || "尚未识别"],
+    ["连接地址", hd.address],
+    ["处理器", f.cpu ? `${f.cpu}${f.threads ? ` (${f.threads} 线程)` : ""}` : "–"],
+    [
+      "内存使用",
+      m
+        ? `${fmtGB(m.used, 1)} / ${fmtGB(m.total, 1)} GB (剩 ${fmtGB(Math.max(0, m.total - m.used), 1)} GB)`
+        : f.mem_total
+          ? fmtBytes(f.mem_total)
+          : "–",
+    ],
+    ["实时网络", L?.net ? `下载 ${fmtRate(L.net.rx)} · 上传 ${fmtRate(L.net.tx)}` : "–"],
+    ["网络延迟", hd.kind === "local" ? "本机直连" : hd.rtt_ms != null ? `${fmtNum(hd.rtt_ms, 1)} ms` : "–"],
+  ];
+  if (L?.load) specRows.push(["系统负载", L.load.map((x) => fmtNum(x, 2)).join(" / ")]);
+  if (m && m.swap_total) specRows.push(["交换分区", `${fmtBytes(m.swap_used)} / ${fmtBytes(m.swap_total)}`]);
+  if (hd.tags && hd.tags.length) specRows.push(["标签", hd.tags.join("、")]);
+
+  $("#d-specs").replaceChildren(
+    ...specRows.map(([k, v]) => h("div", { class: "detail-spec-row" }, h("dt", { text: k }), h("dd", { text: v }))),
+  );
+}
+
+function drawDetailScope() {
+  if (!S.detailNode || $("#detail-overlay").hidden) return;
+  const card = S.nodes.get(S.detailNode);
+  if (!card) return;
+  const cv = $("#d-scope");
+  const ctx = cv.getContext("2d");
+  const W = cv.clientWidth;
+  const H = cv.clientHeight;
+  const dpr = devicePixelRatio || 1;
+  if (!W || !H) return;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const x0 = 36;
+  const x1 = W - 14;
+  const y0 = 14;
+  const y1 = H - 24;
+  const span = HIST * S.interval;
+  const now = Date.now() / 1000;
+  const X = (t) => x1 - ((now - t) / span) * (x1 - x0);
+  const Y = (v) => y1 - (Math.max(0, Math.min(100, v)) / 100) * (y1 - y0);
+
+  // Horizontal grid lines
+  ctx.lineWidth = 1;
+  for (let j = 0; j <= 4; j++) {
+    const y = Math.round(y0 + (j / 4) * (y1 - y0)) + 0.5;
+    ctx.strokeStyle = j === 4 ? COLORS.axis : COLORS.grid;
+    ctx.beginPath();
+    ctx.moveTo(x0, y);
+    ctx.lineTo(x1, y);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = COLORS.text3;
+  ctx.font = `500 11px ${COLORS.font}`;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  ctx.fillText("100%", x0 - 6, y0);
+  ctx.fillText("50%", x0 - 6, (y0 + y1) / 2);
+  ctx.fillText("0%", x0 - 6, y1);
+  ctx.textBaseline = "alphabetic";
+  ctx.textAlign = "left";
+  ctx.fillText(`-${Math.round(span / 60)} 分钟`, x0, H - 6);
+  ctx.textAlign = "right";
+  ctx.fillText("实时", x1, H - 6);
+
+  const ser = detailSeries(card);
+  const gapLimit = Math.max(4, S.interval * 4 + 2);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x0, y0 - 2, x1 - x0, y1 - y0 + 4);
+  ctx.clip();
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  for (const s of ser) {
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2;
+    ctx.setLineDash(s.dash);
+    ctx.beginPath();
+    let prevT = null;
+    let started = false;
+    for (const snap of card.hist) {
+      const v = s.val(snap);
+      const t = snap.rt ?? snap.t;
+      if (v == null) {
+        started = false;
+        continue;
+      }
+      if (!started || prevT == null || t - prevT > gapLimit) ctx.moveTo(X(t), Y(v));
+      else ctx.lineTo(X(t), Y(v));
+      started = true;
+      prevT = t;
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+  ctx.setLineDash([]);
+
+  // Hover tooltip
+  const tip = $("#d-tip");
+  if (S.detailHoverX == null || S.detailHoverX < x0 || S.detailHoverX > x1 || !card.hist.length) {
+    tip.hidden = true;
+    return;
+  }
+  const tAt = now - ((x1 - S.detailHoverX) / (x1 - x0)) * span;
+  let best = null;
+  for (const snap of card.hist) {
+    const t = snap.rt ?? snap.t;
+    if (!best || Math.abs(t - tAt) < Math.abs((best.rt ?? best.t) - tAt)) best = snap;
+  }
+  if (!best || Math.abs((best.rt ?? best.t) - tAt) > gapLimit) {
+    tip.hidden = true;
+    return;
+  }
+  const bx = Math.round(X(best.rt ?? best.t)) + 0.5;
+  ctx.strokeStyle = "rgba(255,255,255,0.28)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(bx, y0);
+  ctx.lineTo(bx, y1);
+  ctx.stroke();
+
+  const rows = ser.map((s) => {
+    const v = s.val(best);
+    return h(
+      "div",
+      { class: "chart-tip-row" },
+      h("i", { class: "legend-swatch", style: `background:${s.color}` }),
+      s.name,
+      h("b", { text: v == null ? "–" : `${fmtNum(v)}%` }),
+    );
+  });
+  tip.replaceChildren(h("div", { class: "chart-tip-t", text: `${hhmmss(best.rt ?? best.t)}` }), ...rows);
+  tip.hidden = false;
+  const tw = tip.offsetWidth;
+  tip.style.left = `${bx + 12 + tw > W ? Math.max(8, bx - 12 - tw) : bx + 12}px`;
+}
+
+function drawDetailCores() {
+  if (!S.detailNode || $("#detail-overlay").hidden) return;
+  const card = S.nodes.get(S.detailNode);
+  const cores = card?.latest?.cpu?.cores || [];
+  if (!cores.length) return;
+  const cv = $("#d-cores");
+  const ctx = cv.getContext("2d");
+  const W = cv.clientWidth;
+  const H = cv.clientHeight;
+  const dpr = devicePixelRatio || 1;
+  if (!W || !H) return;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const pad = 8;
+  const gap = cores.length > 32 ? 2 : 3;
+  const colW = (W - pad * 2) / cores.length;
+  const maxH = H - pad * 2;
+  S.detailCoreGeom = { pad, colW };
+
+  cores.forEach((p, i) => {
+    const x = pad + i * colW + gap / 2;
+    const w = Math.max(2, colW - gap);
+    ctx.fillStyle = "rgba(255,255,255,0.06)";
+    ctx.fillRect(x, pad, w, maxH);
+    const bh = Math.max(1, (Math.max(0, Math.min(100, p)) / 100) * maxH);
+    ctx.fillStyle = p >= 85 ? "#fb7185" : p >= 55 ? "#fbbf24" : COLORS.cpu;
+    ctx.fillRect(x, pad + (maxH - bh), w, bh);
+  });
+}
+
+$("#d-scope").addEventListener("pointermove", (e) => {
+  S.detailHoverX = e.offsetX;
+  drawDetailScope();
+});
+$("#d-scope").addEventListener("pointerleave", () => {
+  S.detailHoverX = null;
+  $("#d-tip").hidden = true;
+  drawDetailScope();
+});
+$("#d-cores").addEventListener("pointermove", (e) => {
+  const card = S.nodes.get(S.detailNode);
+  const cores = card?.latest?.cpu?.cores || [];
+  if (!cores.length || !S.detailCoreGeom) return;
+  const i = Math.floor((e.offsetX - S.detailCoreGeom.pad) / S.detailCoreGeom.colW);
+  if (i >= 0 && i < cores.length) $("#d-cores").title = `核心 ${i}：${fmtNum(cores[i])}%`;
+});
+new ResizeObserver(() => {
+  drawDetailScope();
+  drawDetailCores();
+}).observe($("#d-chart-box"));
+
+// ───────────────────────────────────────────────────────────── Add Device modal
 function refreshJumpSelect() {
   const sel = $("#a-jump");
   const cur = sel.value;
   const names = [...S.nodes.values()].filter((v) => v.h.kind === "ssh").map((v) => v.h.name);
   if ([...sel.options].slice(1).map((o) => o.value).join("|") === names.join("|")) return;
-  sel.replaceChildren(h("option", { value: "", text: "Direct" }), ...names.map((n) => h("option", { value: n, text: n })));
+  sel.replaceChildren(h("option", { value: "", text: "直连" }), ...names.map((n) => h("option", { value: n, text: n })));
   if (names.includes(cur)) sel.value = cur;
+}
+
+function refreshNodeSelects() {
+  refreshJumpSelect();
+  const sel = $("#j-node");
+  const cur = sel.value;
+  const names = [...S.nodes.values()]
+    .filter((v) => v.h.kind !== "demo" && v.h.status !== "disabled")
+    .map((v) => v.h.name);
+  const want = ["auto", ...names];
+  const have = [...sel.options].map((o) => o.value);
+  if (want.join("|") === have.join("|")) return;
+  sel.replaceChildren(
+    h("option", { value: "auto", text: "自动选择最空闲 GPU" }),
+    ...names.map((n) => h("option", { value: n, text: n })),
+  );
+  if (want.includes(cur)) sel.value = cur;
 }
 
 $("#addnode").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const res = $("#a-result"), btn = $("#a-go");
+  const res = $("#a-result");
+  const btn = $("#a-go");
   const name = $("#a-name").value.trim();
+  const host = $("#a-host").value.trim();
+  const tags = $("#a-tags")
+    .value.split(/[,，]/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
   res.hidden = false;
-  res.replaceChildren(h("span", { text: `Connecting to ${$("#a-host").value.trim()}` }));
+  res.replaceChildren(h("span", { text: `正在连接 ${host}...` }));
   btn.disabled = true;
+  btn.textContent = "连接中...";
+
   try {
-    const r = await api("/api/nodes", { method: "POST", body: JSON.stringify({
-      name, host: $("#a-host").value.trim(), port: Number($("#a-port").value) || 22, user: $("#a-user").value.trim(),
-      jump: $("#a-jump").value, env_setup: $("#a-env").value.trim(),
-    }) });
+    const r = await api("/api/nodes", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        host,
+        port: Number($("#a-port").value) || 22,
+        user: $("#a-user").value.trim(),
+        jump: $("#a-jump").value,
+        env_setup: $("#a-env").value.trim(),
+        tags,
+      }),
+    });
     if (r.connected) {
       const f = r.facts || {};
-      const gpus = (f.gpus || []).map((g) => shortGpu(g.name)).join(", ") || "no NVIDIA GPU";
-      res.replaceChildren(h("span", { class: "ok", text: `Connected ${name}: ${f.os || r.os}, ${f.cpu || "CPU"}, ${gpus}. It is now in the rack above.` }));
+      const gpus = (f.gpus || []).map((g) => shortGpu(g.name)).join("、") || "无独立 GPU";
+      res.replaceChildren(
+        h("span", { class: "ok", text: `已成功接入「${name}」：${shortOs(f.os || r.os)} · ${shortCpu(f.cpu)} · ${gpus}` }),
+      );
+      $("#addnode").reset();
+      $("#a-port").value = "22";
     } else if (r.needs_key) {
       res.replaceChildren(
-        h("span", { text: `Saved ${name}, but the machine doesn't accept rigdeck's key yet. Either:` }),
-        h("span", { text: "Paste this key into the provider's SSH-key settings (or the server's ~/.ssh/authorized_keys), then press Connect again:" }),
+        h("span", { text: `已保存「${name}」，但目标设备尚未信任 rigdeck 公钥，请任选以下方式完成授权：` }),
+        h("span", { text: "1) 将下方公钥粘贴至云平台 SSH 密钥设置或服务器的 ~/.ssh/authorized_keys，然后再次点击「连接并保存」：" }),
         h("pre", { text: r.public_key }),
-        h("span", { text: "Or run this in your own terminal. It asks the password once and installs the key:" }),
-        h("pre", { text: r.bootstrap }));
+        h("span", { text: "2) 或在本机终端执行下方命令（仅提示输入一次密码，自动安装密钥）：" }),
+        h("pre", { text: r.bootstrap }),
+      );
     } else {
-      res.replaceChildren(h("span", { class: "form-error", text: `Saved ${name}, but it isn't reachable yet: ${r.error}` }));
+      res.replaceChildren(h("span", { class: "err", text: `已保存「${name}」，但暂无法连接：${r.error}` }));
     }
   } catch (ex) {
-    res.replaceChildren(h("span", { class: "form-error", text: ex.message }));
+    res.replaceChildren(h("span", { class: "err", text: ex.message }));
   } finally {
     btn.disabled = false;
+    btn.textContent = "连接并保存";
   }
 });
 
-function refreshNodeSelect() {
-  refreshJumpSelect();
-  const sel = $("#j-node");
-  const cur = sel.value;
-  const names = [...S.nodes.values()].filter((v) => v.h.kind !== "demo" && v.h.status !== "disabled").map((v) => v.h.name);
-  const want = ["auto", ...names];
-  const have = [...sel.options].map((o) => o.value);
-  if (want.join("|") === have.join("|")) return;
-  sel.replaceChildren(h("option", { value: "auto", text: "Least-loaded GPU" }), ...names.map((n) => h("option", { value: n, text: n })));
-  if (want.includes(cur)) sel.value = cur;
-}
-
+// ───────────────────────────────────────────────────────────── Jobs view
 function renderJobs() {
   const body = $("#jobs-body");
-  const jobs = [...S.jobs.values()].sort((a, b) => b.created - a.created).slice(0, 40);
+  const jobs = [...S.jobs.values()].sort((a, b) => b.created - a.created).slice(0, 50);
+  const running = jobs.filter((j) => j.status === "running" || j.status === "pending").length;
+
+  const badge = $("#running-badge");
+  badge.textContent = String(running);
+  badge.hidden = running === 0;
+  $("#jobs-count").textContent = `共 ${jobs.length} 条${running ? ` · ${running} 运行中` : ""}`;
+
   if (!jobs.length) {
-    body.replaceChildren(h("tr", { class: "jobs-empty" }, h("td", { colSpan: 7, text: "No jobs yet. Run one above, or with rigdeck run from a terminal." })));
+    body.replaceChildren(
+      h(
+        "tr",
+        { class: "jobs-empty" },
+        h("td", { colSpan: 7, text: "暂无任务记录。你可以在上方直接派发任务，或在终端执行 rigdeck run。" }),
+      ),
+    );
     return;
   }
-  body.replaceChildren(...jobs.map((j) => {
-    const tr = h("tr", { "data-status": j.status, "aria-selected": String(S.selJob === j.id), tabIndex: 0 },
-      h("td", { class: "j-st" }, h("i", { class: "led" }), j.status + (j.exit_code != null && j.status !== "done" ? ` (${j.exit_code})` : "")),
-      h("td", { text: j.id }), h("td", { text: j.node }), h("td", { text: j.gpus || "–" }),
-      h("td", { class: "j-cmd", text: j.command, title: j.command }),
-      h("td", { text: fmtAgo(Date.now() / 1000 - j.created) + " ago" }),
-      h("td", {}, j.status === "running" ? h("button", { class: "key key-small", type: "button", text: "Kill", onclick: (e) => { e.stopPropagation(); killJob(j); } }) : ""));
-    tr.addEventListener("click", () => selectJob(j.id));
-    tr.addEventListener("keydown", (e) => { if (e.key === "Enter") selectJob(j.id); });
-    return tr;
-  }));
+
+  body.replaceChildren(
+    ...jobs.map((j) => {
+      const stLabel =
+        (JOB_STATUS_ZH[j.status] || j.status) +
+        (j.exit_code != null && j.status !== "done" ? ` (${j.exit_code})` : "");
+      const tr = h(
+        "tr",
+        { "data-status": j.status, "aria-selected": String(S.selJob === j.id), tabIndex: 0 },
+        h("td", {}, h("span", { class: `job-pill st-${j.status}`, text: stLabel })),
+        h("td", { class: "j-id", text: j.id }),
+        h("td", { text: j.node }),
+        h("td", { text: j.gpus || "–" }),
+        h("td", { class: "j-cmd", text: j.command, title: j.command }),
+        h("td", { text: fmtAgoZh(Date.now() / 1000 - j.created) }),
+        h(
+          "td",
+          {},
+          j.status === "running"
+            ? h("button", {
+                class: "btn btn-danger btn-xs",
+                type: "button",
+                text: "停止",
+                onclick: (e) => {
+                  e.stopPropagation();
+                  killJob(j);
+                },
+              })
+            : "",
+        ),
+      );
+      tr.addEventListener("click", () => selectJob(j.id));
+      tr.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") selectJob(j.id);
+      });
+      return tr;
+    }),
+  );
 }
 
 async function killJob(j) {
-  if (!confirm(`Kill job ${j.id} on ${j.node}? Its whole process tree is terminated.`)) return;
-  try { upsertJob(await api(`/api/jobs/${j.id}/kill`, { method: "POST" })); } catch (e) { alert(e.message); }
+  if (!confirm(`确定停止设备「${j.node}」上的任务 ${j.id} 吗？\n该任务的整个进程树将被终止。`)) return;
+  try {
+    upsertJob(await api(`/api/jobs/${j.id}/kill`, { method: "POST" }));
+  } catch (e) {
+    alert(`停止失败：${e.message}`);
+  }
 }
 
 function upsertJob(j) {
@@ -515,9 +1250,10 @@ function selectJob(id) {
   S.logOffset = 0;
   clearTimeout(S.logTimer);
   const j = S.jobs.get(id);
-  $("#log-title").textContent = `Job ${id} on ${j?.node ?? "?"}: ${j?.command ?? ""}`;
+  $("#log-title").textContent = `任务 ${id} · ${j?.node ?? "?"} · ${j?.command ?? ""}`;
   $("#log-text").textContent = "";
   $("#log-kill").hidden = j?.status !== "running";
+  $("#log-copy").hidden = false;
   renderJobs();
   pollLog();
 }
@@ -529,7 +1265,7 @@ async function pollLog() {
     const r = await api(`/api/jobs/${id}/log?offset=${S.logOffset}`);
     if (S.selJob !== id) return;
     const pre = $("#log-text");
-    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 32;
     if (r.text) {
       pre.textContent += r.text;
       if (pre.textContent.length > 400000) pre.textContent = pre.textContent.slice(-300000);
@@ -538,60 +1274,109 @@ async function pollLog() {
     S.logOffset = r.offset;
     const j = S.jobs.get(id);
     const more = r.text && r.text.length >= 65536;
-    if (more || j?.status === "running" || j?.status === "pending") S.logTimer = setTimeout(pollLog, more ? 50 : 1000);
-    else if (!pre.textContent) pre.textContent = "(empty log)";
+    if (more || j?.status === "running" || j?.status === "pending") {
+      S.logTimer = setTimeout(pollLog, more ? 50 : 1000);
+    } else if (!pre.textContent) {
+      pre.textContent = "（暂无日志输出）";
+    }
   } catch (e) {
-    $("#log-text").textContent += `\n[rigdeck] could not read the log: ${e.message}\n`;
+    $("#log-text").textContent += `\n[rigdeck] 读取日志失败：${e.message}\n`;
   }
 }
 
 $("#launch").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const btn = $("#j-run"), err = $("#j-error");
+  const btn = $("#j-run");
+  const err = $("#j-error");
   err.hidden = true;
-  btn.disabled = true; btn.textContent = $("#j-sync").value.trim() ? "Uploading" : "Starting";
+  btn.disabled = true;
+  btn.textContent = $("#j-sync").value.trim() ? "上传并启动..." : "启动中...";
   try {
-    const j = await api("/api/jobs", { method: "POST", body: JSON.stringify({
-      node: $("#j-node").value, command: $("#j-cmd").value, gpus: $("#j-gpus").value.trim() || "auto", workdir: $("#j-wd").value.trim(), sync: $("#j-sync").value.trim(),
-    }) });
+    const j = await api("/api/jobs", {
+      method: "POST",
+      body: JSON.stringify({
+        node: $("#j-node").value,
+        command: $("#j-cmd").value,
+        gpus: $("#j-gpus").value.trim() || "auto",
+        workdir: $("#j-wd").value.trim(),
+        sync: $("#j-sync").value.trim(),
+      }),
+    });
     upsertJob(j);
     selectJob(j.id);
   } catch (ex) {
-    err.textContent = ex.message; err.hidden = false;
+    err.textContent = ex.message;
+    err.hidden = false;
   } finally {
-    btn.disabled = false; btn.textContent = "Run job";
+    btn.disabled = false;
+    btn.textContent = "开始运行";
   }
 });
-$("#log-kill").addEventListener("click", () => { const j = S.jobs.get(S.selJob); if (j) killJob(j); });
 
-// ───────────────────────────────────────────── wire
+$("#log-kill").addEventListener("click", () => {
+  const j = S.jobs.get(S.selJob);
+  if (j) killJob(j);
+});
+
+$("#log-copy").addEventListener("click", async () => {
+  const txt = $("#log-text").textContent;
+  if (!txt) return;
+  try {
+    await navigator.clipboard.writeText(txt);
+    const btn = $("#log-copy");
+    btn.textContent = "已复制";
+    setTimeout(() => {
+      btn.textContent = "复制";
+    }, 1400);
+  } catch {
+    // ignore clipboard permission issues
+  }
+});
+
+// ───────────────────────────────────────────────────────────── Wire drawer
 function addWire(entries) {
   const ol = $("#wire");
-  const box = ol;
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+  const atBottom = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 32;
   for (const w of entries) {
     const failed = w.status != null && w.status !== 0;
-    ol.append(h("li", { "data-kind": w.kind, class: failed ? "fail" : "" },
-      h("span", { class: "w-t", text: hhmmss(w.ts) }), h("span", { class: "w-node", text: w.node }),
-      h("span", { class: "w-kind", text: w.kind }), h("span", { class: "w-text", text: w.text }),
-      h("span", { class: "w-ms", text: failed ? `exit ${w.status}` : w.ms != null ? `${fmtNum(w.ms, w.ms < 10 ? 1 : 0)} ms` : "" })));
+    ol.append(
+      h(
+        "li",
+        { "data-kind": w.kind, class: failed ? "fail" : "" },
+        h("span", { class: "w-t", text: hhmmss(w.ts) }),
+        h("span", { class: "w-node", text: w.node }),
+        h("span", { class: "w-kind", text: w.kind }),
+        h("span", { class: "w-text", text: w.text }),
+        h("span", {
+          class: "w-ms",
+          text: failed ? `exit ${w.status}` : w.ms != null ? `${fmtNum(w.ms, w.ms < 10 ? 1 : 0)} ms` : "",
+        }),
+      ),
+    );
   }
   while (ol.children.length > 400) ol.firstElementChild.remove();
-  if (atBottom) box.scrollTop = box.scrollHeight;
+  if (atBottom && !$("#wire-overlay").hidden) ol.scrollTop = ol.scrollHeight;
 }
 
-// ───────────────────────────────────────────── transport
+// ───────────────────────────────────────────────────────────── API & WebSocket
 async function api(path, opts = {}) {
-  const r = await fetch(path, { ...opts, headers: { "content-type": "application/json", "x-rigdeck-token": TOKEN, ...(opts.headers || {}) } });
+  const r = await fetch(path, {
+    ...opts,
+    headers: { "content-type": "application/json", "x-rigdeck-token": TOKEN, ...(opts.headers || {}) },
+  });
   const text = await r.text();
-  let body; try { body = JSON.parse(text); } catch { body = text; }
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = text;
+  }
   if (!r.ok) throw new Error(body?.detail || body || `HTTP ${r.status}`);
   return body;
 }
 
 function setLink(cls, text) {
-  const l = $("#link");
-  l.className = `link ${cls}`;
+  $("#link").className = `conn-status ${cls}`;
   $("#link-text").textContent = text;
 }
 
@@ -599,57 +1384,92 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(TOKEN)}`);
   S.ws = ws;
-  setLink("wait", "Connecting");
+  setLink("wait", "连接中");
   ws.onmessage = (ev) => handle(JSON.parse(ev.data));
-  ws.onopen = () => setLink("ok", "Deck live");
-  ws.onclose = () => { setLink("bad", "Deck server unreachable, retrying"); setTimeout(connect, 2000); };
+  ws.onopen = () => setLink("ok", "实时");
+  ws.onclose = () => {
+    setLink("bad", "重连中");
+    setTimeout(connect, 2000);
+  };
 }
 
 function handle(m) {
   switch (m.type) {
     case "hello": {
-      S.demo = m.state.demo; S.interval = m.state.interval || 1;
+      S.demo = m.state.demo;
+      S.interval = m.state.interval || 1;
       $("#demo-flag").hidden = !S.demo;
-      for (const v of S.nodes.values()) v.el.remove();
+      for (const c of S.nodes.values()) c.el.remove();
       S.nodes.clear();
       for (const n of m.state.nodes) upsertNode(n, n.history || []);
-      S.jobs.clear(); m.jobs.forEach((j) => S.jobs.set(j.id, j)); renderJobs();
-      $("#wire").replaceChildren(); addWire(m.wire);
+      S.jobs.clear();
+      m.jobs.forEach((j) => S.jobs.set(j.id, j));
+      renderJobs();
+      $("#wire").replaceChildren();
+      addWire(m.wire);
       renderTotals();
       break;
     }
-    case "node": upsertNode(m.node); renderTotals(); break;
+    case "node":
+      upsertNode(m.node);
+      renderTotals();
+      break;
     case "snap": {
-      const v = S.nodes.get(m.node);
-      if (v) { v.addSnap(m.data, m.rtt_ms); if (v.r.nosig.hidden === false && v.h.status === "up") v.r.nosig.hidden = true; }
+      const card = S.nodes.get(m.node);
+      if (card) card.addSnap(m.data, m.rtt_ms);
       break;
     }
-    case "removed": { const v = S.nodes.get(m.node); if (v) { v.el.remove(); S.nodes.delete(m.node); } refreshNodeSelect(); break; }
-    case "job": upsertJob(m.job); break;
-    case "wire": addWire(m.entries); break;
+    case "removed": {
+      const card = S.nodes.get(m.node);
+      if (card) {
+        card.el.remove();
+        S.nodes.delete(m.node);
+      }
+      if (S.detailNode === m.node) closeOverlays();
+      refreshNodeSelects();
+      renderEmptyHint();
+      renderTotals();
+      break;
+    }
+    case "job":
+      upsertJob(m.job);
+      break;
+    case "wire":
+      addWire(m.entries);
+      break;
   }
 }
 
-// render loop: readouts when new data arrives, scopes at ~12 fps so traces scroll smoothly
-let lastScope = 0;
+// Render loop: update dirty cards cleanly; only redraw detail chart when drawer is open
+let lastChartDraw = 0;
 function frame(ts) {
   let changed = false;
-  for (const v of S.nodes.values()) if (v.dirty) { v.render(); changed = true; }
-  if (changed) renderTotals();
-  if (ts - lastScope > 80 && !document.hidden) {
-    lastScope = ts;
-    for (const v of S.nodes.values()) v.drawScope();
+  for (const card of S.nodes.values()) {
+    if (card.dirty) {
+      card.render();
+      changed = true;
+    }
+  }
+  if (changed) {
+    renderTotals();
+    if (S.detailNode && !$("#detail-overlay").hidden) {
+      renderDetailDrawer();
+      drawDetailCores();
+    }
+  }
+  if (S.detailNode && !$("#detail-overlay").hidden && ts - lastChartDraw > 120 && !document.hidden) {
+    lastChartDraw = ts;
+    drawDetailScope();
   }
   requestAnimationFrame(frame);
 }
 
+// Refresh relative timestamps once every 5 s
 setInterval(() => {
-  $("#clock").textContent = new Date().toLocaleTimeString("en-GB", { hour12: false });
-  for (const v of S.nodes.values()) if (v.h.status === "up") v.setHeader(v.h);
-}, 1000);
+  if (S.view === "jobs" && S.jobs.size) renderJobs();
+  if (S.detailNode && !$("#detail-overlay").hidden) renderDetailDrawer();
+}, 5000);
 
-document.body.classList.add("warm");
-setTimeout(() => document.body.classList.remove("warm"), 1500);
 renderJobs();
 connect();
 requestAnimationFrame(frame);

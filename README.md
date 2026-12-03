@@ -1,6 +1,6 @@
 # rigdeck
 
-**Agentless SSH compute fleet for one person's machines.** From a Mac, drive the CPUs and GPUs of every box you own or rent — over plain SSH, with nothing installed on the remote side — and watch them on a bench-instrument style telemetry deck.
+**Agentless SSH compute fleet for one person's machines.** From a Mac, drive the CPUs and GPUs of every box you own or rent — over plain SSH, with nothing installed on the remote side — and monitor them on a clean, real-time overview dashboard.
 
 > 一句话：在 Mac 上统一调用自己所有电脑（以及租来的云 GPU）的 CPU / GPU。远端零安装，只用 SSH；每一条发出去的命令都看得见。
 
@@ -12,7 +12,7 @@
 
 | 能力 | 命令 / 位置 |
 |---|---|
-| 一次性免密：输一次密码，装上专用密钥，之后全自动 | `rigdeck node add desk --host 192.168.1.20 --user me`，或仪表盘里的 **Connect a machine** |
+| 一次性免密：输一次密码，装上专用密钥，之后全自动 | `rigdeck node add desk --host 192.168.1.20 --user me`，或仪表盘右上角的 **+ 添加设备** |
 | 接入外部算力：自定义端口、跳板机、云平台 | `rigdeck node add cloud1 --host x.com --port 41022 --user root --jump desk` |
 | 实时看全部机器的 CPU / 每核 / 内存 / GPU 利用率 / 显存 / 温度 / 功耗 | `rigdeck serve --open`（仪表盘），`rigdeck status`（终端） |
 | 把任务派到最空闲的 GPU（跨机器自动选卡） | `rigdeck run --sync . -- python train.py` |
@@ -26,7 +26,7 @@
 ## 设计原则：透明
 
 - **远端零安装（agentless）**。采集靠一段可读的 shell / PowerShell 循环，通过 SSH 流式返回原始数据，所有计算（CPU 差分、网速、内存口径）都在 Mac 端完成。`rigdeck probe show linux|windows|darwin` 打印的就是会在节点上跑的完整脚本。
-- **Wire 面板**。仪表盘里实时列出 rigdeck 发出的每一条命令、耗时、退出码。
+- **通信日志抽屉**。点击右上角 `>_` 图标可随时查看 rigdeck 发出的每一条 SSH 命令、耗时和退出码。
 - **所有状态在一个目录**：`~/.rigdeck/`（节点清单 TOML、专用密钥、known_hosts、任务账本 SQLite）。不碰你的 `~/.ssh`。
 - **任务在节点上也是透明的**：`~/.rigdeck/jobs/<id>/` 里就是 `run.sh`（或 `run.cmd`）、`log`、`exit`，可以直接 SSH 上去看。
 - 依赖很少：`asyncssh`、`fastapi`、`uvicorn`。前端是纯 HTML/CSS/JS，没有构建步骤，没有 CDN。

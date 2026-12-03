@@ -67,8 +67,8 @@ def run_app(port: int = 7310, interval: float = 1.0) -> int:
 
     _brand_process()
     webview.create_window(
-        "rigdeck", f"http://127.0.0.1:{port}/", width=1520, height=960, min_size=(900, 600),
-        background_color="#04070e", text_select=True,
+        "rigdeck", f"http://127.0.0.1:{port}/", width=1360, height=880, min_size=(860, 580),
+        background_color="#0b0e14", text_select=True,
     )  # fmt: skip
     webview.start()
 
