@@ -51,7 +51,7 @@ while :; do
     echo "@@acpu"; ps -eo pcpu 2>/dev/null | awk -v n="$NC" 'NR>1{{s+=$1}} END{{printf "%.1f\\n", (n>0?s/n:s)}}'
   fi
   echo "@@mem"; grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
-  echo "@@load"; cat /proc/loadavg 2>/dev/null
+  echo "@@load"; cat /proc/loadavg 2>/dev/null || uptime 2>/dev/null | sed -n 's/.*load average: *//p'
   echo "@@net"; tail -n +3 /proc/net/dev 2>/dev/null
   if [ $NV = 1 ]; then
     echo "@@gpu"; {NV_QUERY} 2>&1
@@ -337,8 +337,11 @@ class MetricsComputer:
                 if v is not None:
                     snap["cpu"] = {"total": max(0.0, min(100.0, v)), "cores": []}
             snap["mem"] = self._linux_mem(s.get("mem", []))
-            load = s.get("load", [""])[0].split()
-            snap["load"] = [_num(x) for x in load[:3]] if len(load) >= 3 else None
+            load_tokens = (s.get("load") or [""])[0].replace(",", " ").split()
+            load_nums = [_num(x) for x in load_tokens[:3]]
+            snap["load"] = (
+                load_nums if len(load_nums) == 3 and all(v is not None for v in load_nums) else None
+            )
             snap["net"] = self._rate(self._linux_net(s.get("net", [])), now)
         elif self.os == "darwin":
             snap["cpu"], snap["load"] = self._darwin_top(s.get("mtop", []))

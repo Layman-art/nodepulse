@@ -276,6 +276,7 @@ def test_legacy_rigdeck_home_fallback(tmp_path, monkeypatch):
 
 def test_android_termux_fallback():
     mc = probes.MetricsComputer("linux")
+    # Android 11+ restricts /proc/stat, /proc/loadavg, and /proc/net/dev — sections exist but can be empty.
     text = "\n".join([
         "@@NODEPULSE BEGIN 1764680000",
         "@@acpu",
@@ -283,12 +284,33 @@ def test_android_termux_fallback():
         "@@mem",
         "MemTotal:       16384000 kB",
         "MemAvailable:   10000000 kB",
+        "@@load",
+        "@@net",
         "@@NODEPULSE END",
     ])
     (f,) = _frames(text)
     s = mc.compute(f, 1.0)
     assert s["cpu"] == {"total": 18.5, "cores": []}
     assert s["mem"]["used"] == (16384000 - 10000000) * 1024
+    assert s["load"] is None
+    assert s["net"] is None
+
+    # Comma-separated `uptime` fallback when /proc/loadavg is unreadable.
+    text_uptime = "\n".join([
+        "@@NODEPULSE BEGIN 1764680001",
+        "@@acpu",
+        "2.3",
+        "@@mem",
+        "MemTotal:       16384000 kB",
+        "MemAvailable:   10000000 kB",
+        "@@load",
+        "14.13, 13.91, 14.18",
+        "@@net",
+        "@@NODEPULSE END",
+    ])
+    (f2,) = _frames(text_uptime)
+    s2 = mc.compute(f2, 2.0)
+    assert s2["load"] == [14.13, 13.91, 14.18]
 
 
 def test_windows_probe_fits_cmd_line_limit():
