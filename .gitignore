@@ -8,8 +8,9 @@ dist/
 .pytest_cache/
 .ruff_cache/
 
-# rigdeck runtime state never lives in the repo (it is in ~/.rigdeck),
-# but guard against accidental copies anyway.
+# Runtime state never lives in the repo (it is in ~/.nodepulse, or the legacy
+# ~/.rigdeck), but guard against accidental copies anyway.
+.nodepulse/
 .rigdeck/
 nodes.toml
 known_hosts
@@ -22,4 +23,5 @@ token
 
 # local tooling / outputs
 .claude/
+nodepulse-results/
 rigdeck-results/
