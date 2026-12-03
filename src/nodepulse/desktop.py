@@ -13,6 +13,8 @@ import urllib.request
 from pathlib import Path
 
 ICON = Path(__file__).parent / "web" / "icon.png"
+DARK_BG_HEX = "#0b0e14"
+DARK_BG_RGB = (0x0B / 255.0, 0x0E / 255.0, 0x14 / 255.0)
 
 
 def _alive(port: int) -> bool:
@@ -24,20 +26,57 @@ def _alive(port: int) -> bool:
 
 
 def _brand_process() -> None:
-    """Menu-bar name and Dock icon: show 'NodePulse', not 'Python'."""
+    """Menu-bar name, Dock icon, and Dark Aqua appearance for native macOS chrome."""
     try:
-        from AppKit import NSApplication, NSImage
+        from AppKit import NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSImage
         from Foundation import NSBundle
 
         info = NSBundle.mainBundle().infoDictionary()
         if info is not None:
             info["CFBundleName"] = "NodePulse"
+            info["NSRequiresAquaSystemAppearance"] = False
+        app = NSApplication.sharedApplication()
+        dark = NSAppearance.appearanceNamed_(NSAppearanceNameDarkAqua)
+        if dark is not None:
+            app.setAppearance_(dark)
         if ICON.exists():
-            NSApplication.sharedApplication().setApplicationIconImage_(
-                NSImage.alloc().initWithContentsOfFile_(str(ICON))
-            )
+            app.setApplicationIconImage_(NSImage.alloc().initWithContentsOfFile_(str(ICON)))
     except Exception:  # noqa: BLE001 — cosmetic only
         pass
+
+
+def _style_dark_titlebar(win) -> None:
+    """Force macOS NSWindow titlebar to match the dark UI (#0b0e14), overriding pywebview's
+    explicit `NSColor.windowBackgroundColor()` on NSTitlebarContainerView."""
+
+    def _apply() -> None:
+        try:
+            from AppKit import NSAppearance, NSAppearanceNameDarkAqua, NSColor
+
+            ns_win = getattr(win, "native", None)
+            if ns_win is None:
+                return
+            dark = NSAppearance.appearanceNamed_(NSAppearanceNameDarkAqua)
+            if dark is not None:
+                ns_win.setAppearance_(dark)
+            bg = NSColor.colorWithSRGBRed_green_blue_alpha_(*DARK_BG_RGB, 1.0)
+            ns_win.setTitlebarAppearsTransparent_(True)
+            ns_win.setBackgroundColor_(bg)
+            try:
+                titlebar = ns_win.contentView().superview().subviews().lastObject()
+                if titlebar is not None and titlebar.respondsToSelector_("setBackgroundColor:"):
+                    titlebar.setBackgroundColor_(bg)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001 — cosmetic only
+            pass
+
+    try:
+        from PyObjCTools import AppHelper
+
+        AppHelper.callAfter(_apply)
+    except Exception:  # noqa: BLE001
+        _apply()
 
 
 def run_app(port: int = 7310, interval: float = 1.0) -> int:
@@ -66,10 +105,12 @@ def run_app(port: int = 7310, interval: float = 1.0) -> int:
             time.sleep(0.05)
 
     _brand_process()
-    webview.create_window(
+    win = webview.create_window(
         "NodePulse", f"http://127.0.0.1:{port}/", width=1360, height=880, min_size=(860, 580),
-        background_color="#0b0e14", text_select=True,
+        background_color=DARK_BG_HEX, text_select=True,
     )  # fmt: skip
+    win.events.before_show += lambda: _style_dark_titlebar(win)
+    win.events.shown += lambda: _style_dark_titlebar(win)
     webview.start()
 
     if server is not None:

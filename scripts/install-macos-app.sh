@@ -44,6 +44,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSRequiresAquaSystemAppearance</key><false/>
   <key>NSDocumentsFolderUsageDescription</key><string>NodePulse uploads the project folders you choose to your machines before running jobs.</string>
   <key>NSDesktopFolderUsageDescription</key><string>NodePulse uploads the project folders you choose to your machines before running jobs.</string>
 </dict>
@@ -56,9 +57,10 @@ command -v clang >/dev/null 2>&1 || { echo "needs Xcode Command Line Tools: xcod
 clang -O2 -mmacosx-version-min=12.0 -o "$APP/Contents/MacOS/nodepulse" "$REPO/scripts/launcher.c"
 codesign --force --deep -s - "$APP"
 
-# let Finder / Launchpad pick up the new bundle and icon
+# let Finder / Launchpad / Spotlight pick up the new bundle and icon
 touch "$APP"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true
+mdimport "$APP" 2>/dev/null || true
 
 echo "● done"
 echo "   app:      $APP   (Launchpad / Spotlight: NodePulse)"

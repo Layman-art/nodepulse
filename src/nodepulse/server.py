@@ -79,15 +79,19 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
     tasks: list[asyncio.Task] = []
 
     async def job_watch():
+        """Poll SQLite + remote nodes so jobs started by AI agents (MCP/CLI) appear live in the UI."""
+        seen: dict[str, tuple] = {
+            j.id: (j.status, j.exit_code, j.finished, j.pid) for j in store.list(200)
+        }
         while True:
-            await asyncio.sleep(3)
+            await asyncio.sleep(2)
             for job in store.list(200):
-                if not job.active or job.node not in inv.nodes:
-                    continue
-                before = job.status
-                with contextlib.suppress(Exception):
-                    job = await runner.refresh(job)
-                if job.status != before:
+                if job.active and job.node in inv.nodes:
+                    with contextlib.suppress(Exception):
+                        job = await runner.refresh(job)
+                sig = (job.status, job.exit_code, job.finished, job.pid)
+                if seen.get(job.id) != sig:
+                    seen[job.id] = sig
                     fleet._publish({"type": "job", "job": job.to_json()})
 
     async def wire_pump():

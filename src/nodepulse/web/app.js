@@ -741,6 +741,11 @@ function setView(name) {
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-selected", String(active));
   }
+  if (name === "jobs" && !S.selJob && S.jobs.size) {
+    const all = [...S.jobs.values()].sort((a, b) => b.created - a.created);
+    const activeJob = all.find((j) => j.status === "running" || j.status === "pending") || all[0];
+    if (activeJob) selectJob(activeJob.id);
+  }
 }
 
 for (const btn of document.querySelectorAll(".nav-tab")) {
