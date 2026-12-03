@@ -2,16 +2,16 @@
 
 The remote side runs a readable script that prints framed sections once per interval:
 
-    @@RIGDECK BEGIN <unix-ts>
+    @@NODEPULSE BEGIN <unix-ts>
     @@cpu
     cpu  4705 356 584 3699176 23060 0 277 0 0 0
     ...
     @@gpu
     0, GPU-..., NVIDIA GeForce RTX 5070, 37, 12, 2301, 12227, 48, 81.3, 250.0, 30, 2655, 3090, P2
-    @@RIGDECK END
+    @@NODEPULSE END
 
 All arithmetic (CPU deltas, network rates, memory accounting) happens HERE on the
-controller, so the remote script stays dumb and auditable. `rigdeck probe show <os>`
+controller, so the remote script stays dumb and auditable. `nodepulse probe show <os>`
 prints exactly what will run on a node.
 """
 
@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from rigdeck.transport import powershell
+from nodepulse.transport import powershell
 
 PROBE_VERSION = 1
 
@@ -42,7 +42,7 @@ def _linux_probe(interval: float) -> str:
     return f"""export LC_ALL=C
 NV=0; command -v nvidia-smi >/dev/null 2>&1 && NV=1
 while :; do
-  echo "@@RIGDECK BEGIN $(date +%s)"
+  echo "@@NODEPULSE BEGIN $(date +%s)"
   echo "@@cpu"; grep '^cpu' /proc/stat
   echo "@@mem"; grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
   echo "@@load"; cat /proc/loadavg
@@ -51,7 +51,7 @@ while :; do
     echo "@@gpu"; {NV_QUERY} 2>&1
     echo "@@gpuproc"; {NV_APPS} 2>/dev/null
   fi
-  echo "@@RIGDECK END" || exit 0
+  echo "@@NODEPULSE END" || exit 0
   sleep {interval:g}
 done"""
 
@@ -61,14 +61,14 @@ def _darwin_probe(interval: float) -> str:
     return f"""export LC_ALL=C
 while :; do
   T=$(top -l 2 -s {max(1, round(interval))} -n 0 | grep -E '^(CPU usage|Load Avg)' | tail -2)
-  echo "@@RIGDECK BEGIN $(date +%s)"
+  echo "@@NODEPULSE BEGIN $(date +%s)"
   echo "@@mtop"; echo "$T"
   echo "@@vmstat"; vm_stat
   echo "@@mmem"; sysctl -n hw.memsize
   echo "@@swap"; sysctl -n vm.swapusage
   echo "@@agpu"; ioreg -r -d 1 -w 0 -c IOAccelerator | grep -oE '"(Device Utilization %|In use system memory)"=[0-9]+'
   echo "@@mnet"; netstat -ibn | grep '<Link#' | grep -v '^lo'
-  echo "@@RIGDECK END" || exit 0
+  echo "@@NODEPULSE END" || exit 0
 done"""
 
 
@@ -82,7 +82,7 @@ $w=[Console]::Out
 while($true){{
  $sw=[Diagnostics.Stopwatch]::StartNew()
  $b=New-Object Text.StringBuilder
- [void]$b.AppendLine('@@RIGDECK BEGIN '+[DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+ [void]$b.AppendLine('@@NODEPULSE BEGIN '+[DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
  [void]$b.AppendLine('@@wcpu')
  foreach($p in (Get-CimInstance -CimSession $cs Win32_PerfRawData_PerfOS_Processor)){{[void]$b.AppendLine($p.Name+'|'+$p.PercentProcessorTime+'|'+$p.Timestamp_Sys100NS)}}
  $o=Get-CimInstance -CimSession $cs Win32_OperatingSystem
@@ -96,7 +96,7 @@ while($true){{
   [void]$b.AppendLine('@@gpuproc')
   foreach($l in (& nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits)){{[void]$b.AppendLine($l)}}
  }}
- [void]$b.AppendLine('@@RIGDECK END')
+ [void]$b.AppendLine('@@NODEPULSE END')
  try{{$w.Write($b.ToString());$w.Flush()}}catch{{exit}}
  $left={ms}-$sw.ElapsedMilliseconds
  if($left -gt 0){{Start-Sleep -Milliseconds $left}}
@@ -150,7 +150,7 @@ if(Get-Command nvidia-smi -ErrorAction SilentlyContinue){{ & {NV_FACTS} | ForEac
 
 
 def probe_script(os_name: str, interval: float = 1.0) -> str:
-    """Human-readable probe source (what `rigdeck probe show` prints)."""
+    """Human-readable probe source (what `nodepulse probe show` prints)."""
     return {"linux": _linux_probe, "darwin": _darwin_probe, "windows": _windows_probe_ps}[os_name](interval)
 
 
@@ -229,13 +229,13 @@ class FrameAssembler:
         self._sec: str | None = None
 
     def feed(self, line: str) -> Frame | None:
-        if line.startswith("@@RIGDECK BEGIN"):
+        if line.startswith(("@@NODEPULSE BEGIN", "@@RIGDECK BEGIN")):
             ts = _num(line.split()[-1])
             self._cur, self._sec = Frame(int(ts or 0)), None
             return None
         if self._cur is None:
             return None
-        if line.startswith("@@RIGDECK END"):
+        if line.startswith(("@@NODEPULSE END", "@@RIGDECK END")):
             done, self._cur = self._cur, None
             return done
         if line.startswith("@@"):

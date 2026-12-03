@@ -1,4 +1,4 @@
-"""rigdeck command line. Every listing command takes --json (stable, for scripts and Claude)."""
+"""NodePulse command line. Every listing command takes --json (stable, for scripts and AI agents)."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ import shlex
 import sys
 import time
 
-from rigdeck import __version__, paths, probes
-from rigdeck.inventory import Inventory, Node
-from rigdeck.transport import AuthError, Pool, TransportError
+from nodepulse import __version__, paths, probes
+from nodepulse.inventory import Inventory, Node
+from nodepulse.transport import AuthError, Pool, TransportError
 
 # ───────────────────────────────────────────────────────────── output helpers
 _COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
@@ -85,7 +85,7 @@ def ask_password(target: str) -> str | None:
 
 # ───────────────────────────────────────────────────────────── commands
 async def cmd_init(a, inv: Inventory):
-    from rigdeck.bootstrap import ensure_key
+    from nodepulse.bootstrap import ensure_key
 
     pub, created = ensure_key()
     if not inv.path.exists():
@@ -94,11 +94,11 @@ async def cmd_init(a, inv: Inventory):
     print(f"{ok('●')} inventory   {inv.path}  ({len(inv.nodes)} nodes)")
     print(f"{ok('●')} ssh key     {paths.private_key()}  {'(new)' if created else '(existing)'}")
     print(f"\n  public key — paste into cloud consoles / authorized_keys if needed:\n  {acc(pub)}\n")
-    print(f"  next: {acc('rigdeck node add desk --host 192.168.1.20 --user you')}")
+    print(f"  next: {acc('nodepulse node add desk --host 192.168.1.20 --user you')}")
 
 
 async def cmd_key_show(a, inv):
-    from rigdeck.bootstrap import ensure_key
+    from nodepulse.bootstrap import ensure_key
 
     pub, _ = ensure_key()
     if a.json:
@@ -108,8 +108,8 @@ async def cmd_key_show(a, inv):
 
 
 async def _describe(pool, inv, name, bootstrap: bool):
-    from rigdeck.bootstrap import bootstrap as do_bootstrap
-    from rigdeck.bootstrap import connect_and_describe
+    from nodepulse.bootstrap import bootstrap as do_bootstrap
+    from nodepulse.bootstrap import connect_and_describe
 
     if bootstrap:
         return await do_bootstrap(pool, inv, name, ask_password)
@@ -223,6 +223,8 @@ async def cmd_node_set(a, inv: Inventory):
             val = v.lower() in ("1", "true", "yes", "on")
         elif isinstance(cur, int):
             val = int(v)
+        elif isinstance(cur, float):
+            val = float(v)
         elif isinstance(cur, list):
             val = [x for x in v.split(",") if x]
         else:
@@ -234,7 +236,7 @@ async def cmd_node_set(a, inv: Inventory):
 
 async def sample_once(pool: Pool, inv: Inventory, name: str, timeout: float = 25) -> dict:
     """Connect, run the probe until a complete frame with CPU numbers arrives, disconnect."""
-    from rigdeck.fleet import ensure_os, gather_facts
+    from nodepulse.fleet import ensure_os, gather_facts
 
     t = pool.transport(name)
     os_name = await ensure_os(t, inv)
@@ -255,7 +257,7 @@ async def sample_once(pool: Pool, inv: Inventory, name: str, timeout: float = 25
                         break
     finally:
         await stream.close()
-    rtt = (await t.run("echo rigdeck", quiet=True)).ms
+    rtt = (await t.run("echo nodepulse", quiet=True)).ms
     return {"node": name, "os": os_name, "facts": facts, "metrics": snap, "rtt_ms": round(rtt, 2)}
 
 
@@ -301,7 +303,7 @@ async def cmd_status(a, inv: Inventory):
 
 
 def _runner(inv):
-    from rigdeck.jobs import JobRunner, JobStore
+    from nodepulse.jobs import JobRunner, JobStore
 
     pool = Pool(inv)
     return pool, JobRunner(inv, pool, JobStore())
@@ -310,17 +312,28 @@ def _runner(inv):
 async def cmd_run(a, inv: Inventory):
     cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
     if not cmd:
-        raise SystemExit("usage: rigdeck run [--node N|auto] [--gpus auto|0,1|none] -- <command>")
+        raise SystemExit("usage: nodepulse run [--node N|auto] [--gpus auto|0,1|none] -- <command>")
     command = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
     pool, runner = _runner(inv)
     try:
-        job = await runner.submit(a.node, command, gpus=a.gpus, workdir=a.workdir or "", sync=a.sync,
-                                  min_free_gb=a.min_free_gb, excludes=set(a.exclude or []))  # fmt: skip
+        job = await runner.submit(
+            a.node,
+            command,
+            gpus=a.gpus,
+            workdir=a.workdir or "",
+            sync=a.sync,
+            min_free_gb=a.min_free_gb,
+            excludes=set(a.exclude or []),
+            min_free_ram_gb=a.min_free_ram_gb,
+            cpu_threads=a.cpu_threads,
+            safe=not a.unsafe,
+            force=a.force,
+        )
         if a.json and not a.follow:
             emit_json(job.to_json())
             return
         print(
-            f"{ok('▶')} job {acc(job.id)} on {acc(job.node)}  pid {job.pid}  gpus {job.gpus or '-'}  cwd {job.workdir or '~'}"
+            f"{ok('▶')} job {acc(job.id)} on {acc(job.node)}  pid {job.pid}  gpus {job.gpus or 'cpu'}  cwd {job.workdir or '~'}"
         )
         if a.follow:
             return await _follow(runner, job)
@@ -362,8 +375,8 @@ async def cmd_jobs(a, inv):
         return
     colors = {"running": acc, "done": ok, "failed": bad, "killed": warn, "lost": warn, "pending": dim}
     rows = [[acc(j.id), j.node, colors.get(j.status, str)(j.status), "" if j.exit_code is None else str(j.exit_code),
-             j.gpus or "-", time.strftime("%m-%d %H:%M", time.localtime(j.created)), j.command[:60]] for j in jobs]  # fmt: skip
-    table(rows, ["JOB", "NODE", "STATUS", "EXIT", "GPU", "CREATED", "COMMAND"])
+             j.gpus or "cpu", time.strftime("%m-%d %H:%M", time.localtime(j.created)), j.command[:60]] for j in jobs]  # fmt: skip
+    table(rows, ["JOB", "NODE", "STATUS", "EXIT", "RES", "CREATED", "COMMAND"])
 
 
 async def cmd_pull(a, inv):
@@ -380,7 +393,7 @@ async def cmd_pull(a, inv):
 
 
 async def cmd_sweep(a, inv):
-    from rigdeck.sweep import read_commands, run_sweep
+    from nodepulse.sweep import read_commands, run_sweep
 
     text = sys.stdin.read() if a.file == "-" else open(os.path.expanduser(a.file), encoding="utf-8").read()
     commands = read_commands(text)
@@ -411,7 +424,7 @@ async def cmd_sweep(a, inv):
             print(f"{warn('!')} {info['slot']}: {info['error']}")
         elif kind == "summary":
             print(f"{ok('Σ')} {info['ok']}/{info['total']} succeeded in {info['seconds']} s.  "
-                  f"Pull results: {acc('rigdeck pull <job> [path]')}")  # fmt: skip
+                  f"Pull results: {acc('nodepulse pull <job> [path]')}")  # fmt: skip
 
     try:
         done = await run_sweep(runner, commands, sync=a.sync, nodes=a.nodes.split(",") if a.nodes else None,
@@ -455,17 +468,17 @@ def cmd_serve(a, inv: Inventory):
 
     import uvicorn
 
-    from rigdeck.server import create_app
+    from nodepulse.server import create_app
 
     if a.demo:
-        from rigdeck.demo import demo_nodes
+        from nodepulse.demo import demo_nodes
 
         inv = Inventory(path=__import__("pathlib").Path(tempfile.mkdtemp()) / "demo-nodes.toml")
         for n in demo_nodes():
             inv.nodes[n.name] = n
     app = create_app(inv, a.port, interval=a.interval, demo=a.demo)
     url = f"http://127.0.0.1:{a.port}/"
-    print(f"{ok('●')} rigdeck {__version__} deck → {acc(url)}{'   ' + warn('[DEMO DATA]') if a.demo else ''}")
+    print(f"{ok('●')} NodePulse {__version__} → {acc(url)}{'   ' + warn('[DEMO DATA]') if a.demo else ''}")
     if a.open:
         import webbrowser
 
@@ -474,28 +487,28 @@ def cmd_serve(a, inv: Inventory):
 
 
 def cmd_app(a, inv):
-    from rigdeck.desktop import run_app
+    from nodepulse.desktop import run_app
 
     return run_app(a.port, a.interval)
 
 
 def cmd_mcp(a, inv):
-    from rigdeck.mcp_server import main as mcp_main
+    from nodepulse.mcp_server import main as mcp_main
 
     mcp_main()
 
 
 # ───────────────────────────────────────────────────────────── parser
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="rigdeck", description="Agentless SSH compute fleet + telemetry deck.")
-    p.add_argument("--version", action="version", version=f"rigdeck {__version__}")
+    p = argparse.ArgumentParser(prog="nodepulse", description="Agentless SSH compute fleet + real-time overview.")
+    p.add_argument("--version", action="version", version=f"nodepulse {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def jflag(sp):
         sp.add_argument("--json", action="store_true", help="machine-readable output")
         return sp
 
-    sub.add_parser("init", help="create ~/.rigdeck and the dedicated SSH key").set_defaults(fn=cmd_init)
+    sub.add_parser("init", help="create ~/.nodepulse and the dedicated SSH key").set_defaults(fn=cmd_init)
 
     k = sub.add_parser("key", help="ssh key").add_subparsers(dest="sub", required=True)
     jflag(k.add_parser("show", help="print the public key")).set_defaults(fn=cmd_key_show)
@@ -524,7 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
     nr = n.add_parser("rm", help="remove a node")
     nr.add_argument("name")
     nr.set_defaults(fn=cmd_node_rm)
-    ns = n.add_parser("set", help="edit fields: rigdeck node set desk port=2222 env_setup='conda activate x'")
+    ns = n.add_parser("set", help="edit fields: nodepulse node set desk max_cpu_threads=16 min_free_ram_gb=4")
     ns.add_argument("name")
     ns.add_argument("pairs", nargs="+")
     ns.set_defaults(fn=cmd_node_set)
@@ -533,15 +546,20 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--node")
     st.set_defaults(fn=cmd_status)
 
-    r = jflag(sub.add_parser("run", help="run a command on a node (detached; survives disconnects)"))
+    r = jflag(sub.add_parser("run", help="run a command on a node (detached; host crash-safe by default)"))
     r.add_argument(
-        "--node", default="auto", help="node name, or 'auto' = least-loaded NVIDIA GPU in the fleet"
+        "--node", default="auto",
+        help="node name, or 'auto' = least-loaded GPU (or healthiest idle CPU node when --gpus none)",
     )
     r.add_argument("--gpus", default="auto", help="'auto' | '0' | '0,1' | 'none' → CUDA_VISIBLE_DEVICES")
     r.add_argument("--sync", help="upload this local directory first and run inside it")
     r.add_argument("--exclude", action="append", help="extra names to skip when syncing")
     r.add_argument("--workdir")
     r.add_argument("--min-free-gb", type=float, default=0.0, help="only GPUs with this much free VRAM")
+    r.add_argument("--min-free-ram-gb", type=float, default=None, help="override host free-RAM safety guard (GB)")
+    r.add_argument("--cpu-threads", type=int, default=0, help="explicit CPU thread cap (0 = auto safe headroom)")
+    r.add_argument("--unsafe", action="store_true", help="disable nice/oom_score_adj/thread headroom guards")
+    r.add_argument("--force", action="store_true", help="skip pre-flight host RAM and thermal safety checks")
     r.add_argument("-f", "--follow", action="store_true", help="stream the log until the job ends")
     r.add_argument("cmd", nargs=argparse.REMAINDER)
     r.set_defaults(fn=cmd_run)
@@ -559,7 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl = jflag(sub.add_parser("pull", help="copy a job's results (and log) back to this Mac"))
     pl.add_argument("job")
     pl.add_argument("path", nargs="?", help="file/dir relative to the job's working dir (default: all of it)")
-    pl.add_argument("--to", help="destination (default: ./rigdeck-results/<job>)")
+    pl.add_argument("--to", help="destination (default: ./nodepulse-results/<job>)")
     pl.set_defaults(fn=cmd_pull)
 
     lg = sub.add_parser("logs", help="print a job log")
@@ -576,19 +594,19 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--interval", type=float, default=1.0)
     ps.set_defaults(fn=cmd_probe_show)
 
-    sv = sub.add_parser("serve", help="start the deck (dashboard) on 127.0.0.1")
+    sv = sub.add_parser("serve", help="start the NodePulse dashboard on 127.0.0.1")
     sv.add_argument("--port", type=int, default=7310)
     sv.add_argument("--interval", type=float, default=1.0, help="sampling period in seconds")
-    sv.add_argument("--demo", action="store_true", help="synthetic nodes, for previewing the deck")
+    sv.add_argument("--demo", action="store_true", help="synthetic nodes, for previewing the dashboard")
     sv.add_argument("--open", action="store_true", help="open the browser")
     sv.set_defaults(fn=cmd_serve)
 
-    ap = sub.add_parser("app", help="open the deck in a native Mac window (starts the server if needed)")
+    ap = sub.add_parser("app", help="open NodePulse in a native Mac window (starts the server if needed)")
     ap.add_argument("--port", type=int, default=7310)
     ap.add_argument("--interval", type=float, default=1.0)
     ap.set_defaults(fn=cmd_app)
 
-    sub.add_parser("mcp", help="run as an MCP server (stdio) so Claude can drive the fleet").set_defaults(
+    sub.add_parser("mcp", help="run as an MCP server (stdio) so AI agents can drive the fleet").set_defaults(
         fn=cmd_mcp
     )
     return p

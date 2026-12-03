@@ -1,11 +1,11 @@
-"""MCP server: lets Claude (Claude Code / Claude Desktop) drive the fleet.
+"""MCP server: lets AI agents (Claude Code, Antigravity, etc.) safely drive the compute fleet.
 
-    claude mcp add rigdeck -- /path/to/rigdeck/.venv/bin/rigdeck mcp
+    claude mcp add nodepulse -- /path/to/nodepulse/.venv/bin/nodepulse mcp
 
-Typical use: "connect the rented box at region-7.example.com:41022 as root" → Claude calls
-add_node; if the key is not authorized yet, the tool returns the public key and exact
-instructions. Passwords NEVER go through MCP — the human runs
-`rigdeck node bootstrap <name>` in a terminal, or pastes the key into the provider console.
+Typical use: the user tells the agent "train this model on whichever GPU is free" or "run this
+preprocessing job on a free CPU machine" → the agent checks `fleet_status` and calls `run_job`.
+Host crash-prevention safeguards (low CPU priority, Linux oom_score_adj, safe CPU thread headroom,
+pre-flight host RAM & thermal guard) are enabled by default while letting GPUs run up to 100%.
 """
 
 from __future__ import annotations
@@ -13,26 +13,32 @@ from __future__ import annotations
 import asyncio
 import contextlib
 
-from rigdeck.bootstrap import connect_and_describe, ensure_key
-from rigdeck.inventory import Inventory, Node
-from rigdeck.jobs import JobRunner, JobStore
-from rigdeck.transport import AuthError, Pool, TransportError
+from nodepulse.bootstrap import connect_and_describe, ensure_key
+from nodepulse.inventory import Inventory, Node
+from nodepulse.jobs import JobRunner, JobStore
+from nodepulse.transport import AuthError, Pool, TransportError
 
 try:  # mcp >= 2
     from mcp.server.mcpserver import MCPServer as _Server
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server  # type: ignore[no-redef]
 
-INSTRUCTIONS = """rigdeck controls a personal compute fleet over SSH from the user's Mac.
-Workflow: list_nodes / fleet_status to see machines and live CPU/GPU/memory; add_node to
-connect a new machine (cloud GPU boxes often use a custom port and user 'root'); run_job to
-start a detached command (node='auto' picks the least-loaded NVIDIA GPU; sync uploads a
-local folder first); job_status / job_log to follow; pull_results to copy outputs back.
-Never ask the user for passwords in chat: if add_node reports the key is not authorized, show
-the returned public key and tell the user to either paste it into the provider's SSH-key
-settings or run `rigdeck node bootstrap <name>` in their own terminal."""
+INSTRUCTIONS = """NodePulse controls a personal compute fleet over SSH from the user's Mac.
+Workflow:
+1. Call fleet_status first to inspect live GPU, VRAM, CPU, and free host RAM on every device.
+2. Call run_job to start a detached job:
+   - GPU tasks: node='auto', gpus='auto' (picks the least-loaded healthy NVIDIA GPU; GPUs may run up to 100%).
+   - CPU-only tasks: node='auto', gpus='none' (picks the healthiest device with low CPU load and free RAM).
+   - sync uploads a local Mac folder incrementally before running inside it.
+3. Host crash-prevention is ON by default (safe=True): jobs run with low CPU scheduling priority
+   (nice/BelowNormal), Linux oom_score_adj=500, safe CPU thread headroom, and a pre-flight free-RAM
+   check so remote desktops/laptops never freeze or crash, while GPUs still reach 100%.
+4. Use job_status / job_log to follow progress, kill_job to stop a runaway job, and pull_results to copy outputs back.
+5. Never ask the user for passwords in chat: if add_node reports the key is not authorized, show
+   the returned public key and tell the user to either paste it into the provider's SSH-key
+   settings or run `nodepulse node bootstrap <name>` in their own terminal."""
 
-mcp = _Server("rigdeck", instructions=INSTRUCTIONS)
+mcp = _Server("nodepulse", instructions=INSTRUCTIONS)
 
 
 @contextlib.asynccontextmanager
@@ -47,7 +53,7 @@ async def _ctx():
 
 @mcp.tool()
 async def list_nodes() -> list[dict]:
-    """List configured nodes (name, address, os, tags, env_setup)."""
+    """List configured nodes (name, address, os, tags, env_setup, safety limits)."""
     inv = Inventory()
     return [{"name": n.name, "address": n.address, **n.to_toml()} for n in inv.nodes.values()]
 
@@ -55,7 +61,7 @@ async def list_nodes() -> list[dict]:
 @mcp.tool()
 async def fleet_status(node: str = "") -> list[dict]:
     """One-shot live snapshot (CPU %, memory, per-GPU util/VRAM/temp/power) of one node or all."""
-    from rigdeck.cli import sample_once
+    from nodepulse.cli import sample_once
 
     async with _ctx() as (inv, pool, _):
         names = [node] if node else [n.name for n in inv.enabled()]
@@ -90,7 +96,7 @@ async def add_node(name: str, host: str, port: int = 22, user: str = "", jump: s
             "added": True, "connected": False, "needs_key": True, "public_key": pub,
             "next_steps": [
                 "Paste public_key into the provider's SSH key settings (or the server's ~/.ssh/authorized_keys), then call test_node.",
-                f"Or the user runs in their own terminal: rigdeck node bootstrap {name}   (asks the password once, locally).",
+                f"Or the user runs in their own terminal: nodepulse node bootstrap {name}   (asks the password once, locally).",
             ],
         }  # fmt: skip
     except TransportError as e:
@@ -118,18 +124,37 @@ async def remove_node(name: str) -> dict:
 
 @mcp.tool()
 async def public_key() -> str:
-    """rigdeck's dedicated SSH public key (for authorized_keys / cloud console)."""
+    """NodePulse's dedicated SSH public key (for authorized_keys / cloud console)."""
     return ensure_key()[0]
 
 
 @mcp.tool()
-async def run_job(command: str, node: str = "auto", gpus: str = "auto", sync: str = "", workdir: str = "",
-                  min_free_gb: float = 0.0) -> dict:  # fmt: skip
-    """Start a detached job. node='auto' → least-loaded NVIDIA GPU fleet-wide. gpus: 'auto' | '0' | '0,1' | 'none'.
-    sync: local folder on the Mac to upload first (job runs inside it). Returns the job record (id, node, gpus, pid)."""
+async def run_job(
+    command: str,
+    node: str = "auto",
+    gpus: str = "auto",
+    sync: str = "",
+    workdir: str = "",
+    min_free_gb: float = 0.0,
+    min_free_ram_gb: float | None = None,
+    cpu_threads: int = 0,
+    safe: bool = True,
+) -> dict:
+    """Start a detached job with host crash-prevention enabled by default (GPU may run up to 100%).
+    node='auto' + gpus='auto' → least-loaded healthy NVIDIA GPU fleet-wide.
+    node='auto' + gpus='none' → healthiest idle CPU node fleet-wide.
+    sync: local folder on the Mac to upload first (job runs inside it). Returns job record."""
     async with _ctx() as (_, _p, runner):
         job = await runner.submit(
-            node, command, gpus=gpus, workdir=workdir, sync=sync or None, min_free_gb=min_free_gb
+            node,
+            command,
+            gpus=gpus,
+            workdir=workdir,
+            sync=sync or None,
+            min_free_gb=min_free_gb,
+            min_free_ram_gb=min_free_ram_gb,
+            cpu_threads=cpu_threads,
+            safe=safe,
         )
         return job.to_json()
 

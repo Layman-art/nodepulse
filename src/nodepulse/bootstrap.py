@@ -1,8 +1,8 @@
 """Passwordless setup: one dedicated key, installed once per node.
 
-    rigdeck key show            → print the public key (paste it into a cloud console)
-    rigdeck node add/bootstrap  → asks the node password ONCE in your terminal, installs the
-                                  key, re-connects with the key to prove it works, forgets the password.
+    nodepulse key show            → print the public key (paste it into a cloud console)
+    nodepulse node add/bootstrap  → asks the node password ONCE in your terminal, installs the
+                                    key, re-connects with the key to prove it works, forgets the password.
 
 Windows specifics handled here:
   * admin accounts read C:\\ProgramData\\ssh\\administrators_authorized_keys (not ~/.ssh),
@@ -16,10 +16,10 @@ import re
 import socket
 from collections.abc import Callable
 
-from rigdeck import paths
-from rigdeck.fleet import detect_os, gather_facts
-from rigdeck.inventory import Inventory
-from rigdeck.transport import AuthError, Pool, SSHTransport, TransportError, asyncssh, powershell, wire
+from nodepulse import paths
+from nodepulse.fleet import detect_os, gather_facts
+from nodepulse.inventory import Inventory
+from nodepulse.transport import AuthError, Pool, SSHTransport, TransportError, asyncssh, powershell, wire
 
 
 def ensure_key() -> tuple[str, bool]:
@@ -28,7 +28,7 @@ def ensure_key() -> tuple[str, bool]:
     if priv.exists() and pub.exists():
         return pub.read_text().strip(), False
     host = re.sub(r"[^A-Za-z0-9.-]", "", socket.gethostname().split(".")[0]) or "mac"
-    key = asyncssh.generate_private_key("ssh-ed25519", comment=f"rigdeck@{host}")
+    key = asyncssh.generate_private_key("ssh-ed25519", comment=f"nodepulse@{host}")
     key.write_private_key(str(priv))
     key.write_public_key(str(pub))
     priv.chmod(0o600)
@@ -73,11 +73,11 @@ if({admin}){{icacls (Join-Path $env:ProgramData 'ssh\\administrators_authorized_
 
 async def connect_and_describe(pool: Pool, inv: Inventory, name: str) -> dict:
     t = pool.transport(name)
-    from rigdeck.fleet import ensure_os
+    from nodepulse.fleet import ensure_os
 
     os_name = await ensure_os(t, inv)
     facts = await gather_facts(t, os_name)
-    rtt = (await t.run("echo rigdeck", quiet=True)).ms
+    rtt = (await t.run("echo nodepulse", quiet=True)).ms
     return {"node": name, "os": os_name, "facts": facts, "rtt_ms": round(rtt, 2)}
 
 

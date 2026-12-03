@@ -1,9 +1,9 @@
-"""Local HTTP/WebSocket server for the deck.
+"""Local HTTP/WebSocket server for NodePulse.
 
-Security model (the deck can launch commands on every node, so this matters):
+Security model (NodePulse can manage and run commands on every node, so this matters):
   * binds 127.0.0.1 only
   * Host header must be localhost/127.0.0.1 (blocks DNS-rebinding)
-  * every mutating request needs X-Rigdeck-Token; the token is injected into the page
+  * every mutating request needs X-NodePulse-Token; the token is injected into the page
     served by this process, so other websites cannot read it (same-origin policy)
   * WebSocket checks Origin + token
 """
@@ -21,12 +21,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from rigdeck import __version__, paths, probes, providers
-from rigdeck.bootstrap import connect_and_describe, ensure_key
-from rigdeck.fleet import Fleet
-from rigdeck.inventory import Inventory, Node
-from rigdeck.jobs import JobRunner, JobStore
-from rigdeck.transport import AuthError, Pool, TransportError, wire
+from nodepulse import __version__, paths, probes, providers
+from nodepulse.bootstrap import connect_and_describe, ensure_key
+from nodepulse.fleet import Fleet
+from nodepulse.inventory import Inventory, Node
+from nodepulse.jobs import JobRunner, JobStore
+from nodepulse.transport import AuthError, Pool, TransportError, wire
 
 WEB = Path(__file__).parent / "web"
 
@@ -50,6 +50,9 @@ class NodeRequest(BaseModel):
     workdir: str = ""
     tags: list[str] = []
     note: str = ""
+    max_cpu_threads: int = 0
+    min_free_ram_gb: float = 2.0
+    max_gpu_temp: int = 90
 
 
 class JobRequest(BaseModel):
@@ -59,6 +62,10 @@ class JobRequest(BaseModel):
     workdir: str = ""
     sync: str = ""  # a folder on this Mac, uploaded before the job starts
     min_free_gb: float = 0.0
+    min_free_ram_gb: float | None = None
+    cpu_threads: int = 0
+    safe: bool = True
+    force: bool = False
 
 
 def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = False,
@@ -127,21 +134,22 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
         await fleet.stop()
         await pool.close_all()
 
-    app = FastAPI(title="rigdeck", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(title="NodePulse", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.fleet, app.state.runner, app.state.store = fleet, runner, store
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
         if request.headers.get("host", "") not in hosts:
             return PlainTextResponse("bad host", status_code=421)
-        if request.method not in ("GET", "HEAD") and request.headers.get("x-rigdeck-token") != token:
+        req_token = request.headers.get("x-nodepulse-token") or request.headers.get("x-rigdeck-token")
+        if request.method not in ("GET", "HEAD") and req_token != token:
             return PlainTextResponse("missing/invalid token", status_code=403)
         return await call_next(request)
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
         html = (WEB / "index.html").read_text()
-        return html.replace("__RIGDECK_TOKEN__", token).replace("__RIGDECK_VERSION__", __version__)
+        return html.replace("__NODEPULSE_TOKEN__", token).replace("__NODEPULSE_VERSION__", __version__)
 
     app.mount("/static", StaticFiles(directory=WEB), name="static")
 
@@ -173,6 +181,10 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
                 workdir=req.workdir,
                 sync=req.sync or None,
                 min_free_gb=req.min_free_gb,
+                min_free_ram_gb=req.min_free_ram_gb,
+                cpu_threads=req.cpu_threads,
+                safe=req.safe,
+                force=req.force,
             )
         except (TransportError, ValueError, KeyError) as e:
             raise HTTPException(400, str(e)) from e
@@ -216,11 +228,24 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
         """Add a node and try key login. Passwords are never accepted here: if the key is not
         authorized yet, the response carries the public key and the bootstrap command."""
         if demo:
-            raise HTTPException(400, "demo mode: start `rigdeck serve` without --demo to add real nodes")
+            raise HTTPException(400, "demo mode: start `nodepulse serve` without --demo to add real nodes")
         try:
             providers.factory_for(req.kind)
-            node = Node(name=req.name, kind=req.kind, host=req.host, port=req.port, user=req.user, jump=req.jump,
-                        env_setup=req.env_setup, workdir=req.workdir, tags=req.tags, note=req.note)  # fmt: skip
+            node = Node(
+                name=req.name,
+                kind=req.kind,
+                host=req.host,
+                port=req.port,
+                user=req.user,
+                jump=req.jump,
+                env_setup=req.env_setup,
+                workdir=req.workdir,
+                tags=req.tags,
+                note=req.note,
+                max_cpu_threads=req.max_cpu_threads,
+                min_free_ram_gb=req.min_free_ram_gb,
+                max_gpu_temp=req.max_gpu_temp,
+            )
             fresh = Inventory(inv.path)
             fresh.add(node)
         except (ValueError, KeyError) as e:
@@ -230,8 +255,13 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
             info = await connect_and_describe(pool, inv, req.name)
             return {"added": True, "connected": True, **info}
         except AuthError:
-            return {"added": True, "connected": False, "needs_key": True, "public_key": ensure_key()[0],
-                    "bootstrap": f"rigdeck node bootstrap {req.name}"}  # fmt: skip
+            return {
+                "added": True,
+                "connected": False,
+                "needs_key": True,
+                "public_key": ensure_key()[0],
+                "bootstrap": f"nodepulse node bootstrap {req.name}",
+            }
         except TransportError as e:
             return {"added": True, "connected": False, "error": str(e)}
 
@@ -262,9 +292,16 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
         await sock.accept()
         q = fleet.subscribe()
         try:
-            await sock.send_json({"type": "hello", "version": __version__, "t": time.time(),
-                                  "state": fleet.snapshot(with_history=True), "wire": wire.tail(150),
-                                  "jobs": [j.to_json() for j in store.list(50)]})  # fmt: skip
+            await sock.send_json(
+                {
+                    "type": "hello",
+                    "version": __version__,
+                    "t": time.time(),
+                    "state": fleet.snapshot(with_history=True),
+                    "wire": wire.tail(150),
+                    "jobs": [j.to_json() for j in store.list(50)],
+                }
+            )
             while True:
                 msg = await q.get()
                 await sock.send_json(msg)

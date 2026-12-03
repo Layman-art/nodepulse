@@ -1,8 +1,8 @@
-/* rigdeck.app launcher.
+/* NodePulse.app launcher.
  *
  * macOS refuses shell scripts as an app's main executable, so this tiny Mach-O does the
- * one thing the app needs: run `rigdeck app` through your login shell (so PATH, conda
- * and friends are the same as in Terminal) and append its output to ~/.rigdeck/app.log.
+ * one thing the app needs: run `nodepulse app` through your login shell (so PATH, conda
+ * and friends are the same as in Terminal) and append its output to ~/.nodepulse/app.log.
  * Built and ad-hoc signed by scripts/install-macos-app.sh.
  */
 #include <stdio.h>
@@ -17,20 +17,20 @@ int main(void) {
 
     if (!home || !*home) return 1;
     if (!shell || !*shell) shell = "/bin/zsh";
-    snprintf(dir, sizeof dir, "%s/.rigdeck", home);
+    snprintf(dir, sizeof dir, "%s/.nodepulse", home);
     snprintf(log, sizeof log, "%s/app.log", dir);
-    snprintf(bin, sizeof bin, "%s/.local/bin/rigdeck", home);
+    snprintf(bin, sizeof bin, "%s/.local/bin/nodepulse", home);
     mkdir(dir, 0700);
 
     if (access(bin, X_OK) != 0) {
         execl("/usr/bin/osascript", "osascript", "-e",
-              "display alert \"rigdeck is not installed\" message "
-              "\"Run scripts/install-macos-app.sh in your rigdeck folder.\"",
+              "display alert \"NodePulse is not installed\" message "
+              "\"Run scripts/install-macos-app.sh in your nodepulse folder.\"",
               (char *)NULL);
         return 1;
     }
     if (!freopen(log, "a", stdout) || !freopen(log, "a", stderr)) return 1;
-    execl(shell, shell, "-lc", "exec \"$HOME/.local/bin/rigdeck\" app", (char *)NULL);
-    perror("rigdeck.app: exec login shell");
+    execl(shell, shell, "-lc", "exec \"$HOME/.local/bin/nodepulse\" app", (char *)NULL);
+    perror("NodePulse.app: exec login shell");
     return 1;
 }

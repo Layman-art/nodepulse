@@ -11,13 +11,14 @@ import signal
 
 import pytest
 
-from rigdeck.transport import asyncssh
+from nodepulse.transport import asyncssh
 
 
 @pytest.fixture
-def rig_home(tmp_path, monkeypatch):
-    home = tmp_path / "rigdeck-home"
-    monkeypatch.setenv("RIGDECK_HOME", str(home))
+def np_home(tmp_path, monkeypatch):
+    home = tmp_path / "nodepulse-home"
+    monkeypatch.setenv("NODEPULSE_HOME", str(home))
+    monkeypatch.delenv("RIGDECK_HOME", raising=False)
     return home
 
 

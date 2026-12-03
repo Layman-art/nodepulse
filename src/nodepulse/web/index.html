@@ -3,24 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rigdeck · 算力设备总览</title>
+<title>NodePulse · 设备算力总览</title>
 <link rel="icon" type="image/png" href="/static/icon.png">
 <link rel="stylesheet" href="/static/style.css">
 </head>
-<body data-token="__RIGDECK_TOKEN__" data-version="__RIGDECK_VERSION__">
+<body data-token="__NODEPULSE_TOKEN__">
 
 <header class="topbar" aria-label="顶部导航与汇总">
   <div class="topbar-in">
     <div class="topbar-left">
       <div class="brand">
-        <img class="brand-icon" src="/static/icon.png" alt="rigdeck" width="26" height="26">
-        <span class="brand-name">rigdeck</span>
-        <span class="brand-ver">v__RIGDECK_VERSION__</span>
+        <img class="brand-icon" src="/static/icon.png" alt="NodePulse" width="26" height="26">
+        <span class="brand-name">NodePulse</span>
       </div>
       <nav class="nav-tabs" role="tablist" aria-label="视图切换">
         <button class="nav-tab is-active" id="tab-overview" role="tab" aria-selected="true" data-view="overview" type="button">设备总览</button>
         <button class="nav-tab" id="tab-jobs" role="tab" aria-selected="false" data-view="jobs" type="button">
-          <span>算力任务</span>
+          <span>运行任务</span>
           <span class="tab-badge" id="running-badge" hidden>0</span>
         </button>
       </nav>
@@ -30,6 +29,7 @@
       <span class="fpill"><span class="fpill-k">在线</span><strong id="t-nodes">–</strong></span>
       <span class="fpill" id="fp-gpus"><span class="fpill-k">GPU</span><strong id="t-gpus">–</strong></span>
       <span class="fpill" id="fp-vram"><span class="fpill-k">显存</span><strong id="t-vram">–</strong></span>
+      <span class="fpill" id="fp-cpu"><span class="fpill-k">CPU</span><strong id="t-cpu">–</strong></span>
       <span class="fpill" id="fp-power" hidden><span class="fpill-k">功耗</span><strong id="t-power">–</strong></span>
     </div>
 
@@ -40,7 +40,6 @@
         <span id="link-text">连接中</span>
       </span>
       <button class="btn btn-ghost" id="btn-add-node" type="button">+ 添加设备</button>
-      <button class="btn btn-primary" id="btn-quick-run" type="button">派发任务</button>
       <button class="btn btn-icon" id="btn-wire" type="button" title="查看 SSH 通信日志" aria-label="查看 SSH 通信日志">
         <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="4 6 8 10 4 14"></polyline>
@@ -58,55 +57,24 @@
     <div class="empty-hint" id="empty-rack" hidden>
       <div class="empty-hint-body">
         <strong>当前仅接入了本机</strong>
-        <p>添加你的台式机、笔记本、服务器或云端 GPU 后，即可实时监控并从本机一键调度算力。</p>
+        <p>添加你的台式机、笔记本、服务器、手机/边缘设备或云端 GPU 后，即可实时查看 GPU / CPU / 内存占用，并交由 AI 助手自动安全调度算力。</p>
         <div class="empty-hint-actions">
           <button class="btn btn-primary" id="empty-add-btn" type="button">+ 添加第一台设备</button>
-          <code class="cli-chip">rigdeck node add desk --host 192.168.1.20 --user you</code>
+          <code class="cli-chip">nodepulse node add desk --host 192.168.1.20 --user you</code>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- 视图 2：算力任务派发与日志 -->
-  <section class="view" id="view-jobs" aria-label="算力任务" hidden>
-    <div class="panel launch-panel">
-      <div class="panel-head">
-        <h2>派发算力任务</h2>
-        <span class="panel-sub">从本机直接调度远端设备或自动选择最空闲 GPU 执行计算</span>
-      </div>
-      <form class="launch-form" id="launch" autocomplete="off">
-        <label class="field f-node">
-          <span>目标设备</span>
-          <select id="j-node"><option value="auto">自动选择最空闲 GPU</option></select>
-        </label>
-        <label class="field f-gpus">
-          <span>GPU 分配</span>
-          <input id="j-gpus" value="auto" placeholder="auto / 0,1 / none" spellcheck="false">
-        </label>
-        <label class="field f-cmd">
-          <span>运行命令</span>
-          <input id="j-cmd" placeholder="例如：python train.py --epochs 10" spellcheck="false" required>
-        </label>
-        <div class="f-submit">
-          <button class="btn btn-primary btn-run" type="submit" id="j-run">开始运行</button>
-        </div>
-        <label class="field f-sync">
-          <span>同步本机代码目录（可选，自动增量上传）</span>
-          <input id="j-sync" placeholder="~/Documents/my-project" spellcheck="false">
-        </label>
-        <label class="field f-wd">
-          <span>远端工作目录（可选）</span>
-          <input id="j-wd" placeholder="~（默认主目录）" spellcheck="false">
-        </label>
-        <p class="form-hint">GPU 填 <b>auto</b> 自动选最空闲显卡，填 <b>0,1</b> 指定卡号，填 <b>none</b> 仅用 CPU。批量多卡并行可在终端执行 <code>rigdeck sweep runs.txt --sync .</code></p>
-        <p class="form-error" id="j-error" role="alert" hidden></p>
-      </form>
-    </div>
-
+  <!-- 视图 2：运行任务监控（由 AI Agent / CLI 派发，页面仅实时追踪与紧急停止） -->
+  <section class="view" id="view-jobs" aria-label="运行任务" hidden>
     <div class="jobs-layout">
       <div class="panel jobs-table-panel">
         <div class="panel-head">
-          <h2>任务记录</h2>
+          <div>
+            <h2>运行任务</h2>
+            <p class="panel-desc">由 AI 助手或终端调度到各设备的 GPU / CPU 计算任务，默认启用主机防崩溃保护</p>
+          </div>
           <span class="panel-sub" id="jobs-count">共 0 条</span>
         </div>
         <div class="table-wrap">
@@ -116,7 +84,7 @@
                 <th>状态</th>
                 <th>ID</th>
                 <th>设备</th>
-                <th>GPU</th>
+                <th>资源</th>
                 <th>命令</th>
                 <th>时间</th>
                 <th></th>
@@ -155,8 +123,7 @@
       <button class="btn btn-icon" id="detail-close" type="button" aria-label="关闭详情">✕</button>
     </div>
 
-    <div class="drawer-actions">
-      <button class="btn btn-primary btn-sm" id="d-run" type="button">在此设备运行任务</button>
+    <div class="drawer-actions" id="d-actions">
       <button class="btn btn-ghost btn-sm" id="d-reconnect" type="button">重新连接</button>
       <button class="btn btn-danger-ghost btn-sm" id="d-remove" type="button" hidden>移除设备</button>
     </div>
@@ -196,7 +163,7 @@
 
       <div class="detail-section">
         <div class="section-head">
-          <h3>硬件与连接信息</h3>
+          <h3>硬件与安全保护信息</h3>
         </div>
         <dl class="detail-specs" id="d-specs"></dl>
       </div>
@@ -204,13 +171,13 @@
   </aside>
 </div>
 
-<!-- 抽屉：SSH 通信日志（开发/透明审计按需查看） -->
+<!-- 抽屉：SSH 通信日志 -->
 <div class="overlay" id="wire-overlay" hidden>
   <aside class="drawer drawer-wide" role="dialog" aria-modal="true" aria-labelledby="wire-title">
     <div class="drawer-head">
       <div>
         <h2 id="wire-title">SSH 通信日志</h2>
-        <p class="drawer-sub">rigdeck 发往各节点的每条命令与耗时</p>
+        <p class="drawer-sub">NodePulse 发往各节点的每条命令与耗时</p>
       </div>
       <button class="btn btn-icon" id="wire-close" type="button" aria-label="关闭日志">✕</button>
     </div>
@@ -232,7 +199,7 @@
     <div class="drawer-head">
       <div>
         <h2 id="add-title">添加设备</h2>
-        <p class="drawer-sub">接入局域网主机、笔记本、云端 GPU 或任意支持 SSH 的算力节点</p>
+        <p class="drawer-sub">接入局域网电脑、笔记本、云端 GPU 或任意支持 SSH 的设备</p>
       </div>
       <button class="btn btn-icon" id="add-close" type="button" aria-label="关闭弹窗">✕</button>
     </div>
@@ -265,7 +232,7 @@
         <span>环境激活命令（可选，每次任务前自动执行）</span>
         <input id="a-env" placeholder="例如：source ~/miniconda3/bin/activate torch" spellcheck="false">
       </label>
-      <p class="form-hint field-full">rigdeck 使用专用密钥免密登录，密码不会经过此页面。若目标设备尚未信任密钥，保存后会提供公钥与终端引导命令。</p>
+      <p class="form-hint field-full">NodePulse 使用专用密钥免密登录，密码不会经过此页面。若目标设备尚未信任密钥，保存后会提供公钥与终端引导命令。</p>
       <div class="add-result field-full" id="a-result" aria-live="polite" hidden></div>
       <div class="modal-foot field-full">
         <button class="btn btn-ghost" id="add-cancel" type="button">取消</button>
@@ -297,7 +264,6 @@
         <span class="f-free" hidden></span>
       </div>
       <div class="foot-actions">
-        <button class="link-btn card-run" type="button" hidden>派发</button>
         <button class="link-btn card-detail" type="button">详情 →</button>
       </div>
     </footer>

@@ -29,7 +29,7 @@ from pathlib import Path
 
 import tomli_w
 
-from rigdeck import paths
+from nodepulse import paths
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 
@@ -44,10 +44,14 @@ class Node:
     jump: str = ""  # name of another node to hop through (ProxyJump)
     tags: list[str] = field(default_factory=list)
     env_setup: str = ""  # prepended to every job, e.g. "conda activate torch"
-    workdir: str = ""  # default job directory on the node (empty: ~/.rigdeck/work)
+    workdir: str = ""  # default job directory on the node (empty: ~/.nodepulse/work)
     os: str = ""  # detected on first contact: linux | darwin | windows
     enabled: bool = True
     note: str = ""
+    # Host crash-prevention guardrails (GPU may still run at 100%)
+    max_cpu_threads: int = 0  # 0 = auto safe headroom (~75%, reserving >=2 cores for OS)
+    min_free_ram_gb: float = 2.0  # minimum host free RAM required before accepting a new job
+    max_gpu_temp: int = 90  # thermal guard (°C); GPUs are NOT util-capped
 
     @property
     def is_local(self) -> bool:
@@ -88,7 +92,7 @@ class Inventory:
 
     def save(self) -> None:
         doc = {"nodes": {n.name: n.to_toml() for n in self.nodes.values()}}
-        header = "# rigdeck inventory — safe to edit by hand. Keys/passwords never go here.\n\n"
+        header = "# NodePulse inventory — safe to edit by hand. Keys/passwords never go here.\n\n"
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(header + tomli_w.dumps(doc))
         tmp.chmod(0o600)
@@ -97,7 +101,7 @@ class Inventory:
     def update_fields(self, name: str, **fields) -> None:
         """Persist a few fields of ONE node without clobbering concurrent edits.
 
-        The deck server and the CLI can both hold an Inventory; a blind save() from a
+        The dashboard server and the CLI can both hold an Inventory; a blind save() from a
         long-running process would drop nodes the CLI added meanwhile. So: re-read the
         file, patch just this node, write back, and mirror the change in memory.
         """

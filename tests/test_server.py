@@ -1,8 +1,8 @@
 from fastapi.testclient import TestClient
 
-from rigdeck import providers
-from rigdeck.inventory import Inventory
-from rigdeck.server import create_app, load_token
+from nodepulse import providers
+from nodepulse.inventory import Inventory
+from nodepulse.server import create_app, load_token
 
 
 def _client():
@@ -10,7 +10,7 @@ def _client():
     return TestClient(app)
 
 
-def test_guards_and_node_api(rig_home):
+def test_guards_and_node_api(np_home):
     with _client() as c:
         token = load_token()
         page = c.get("/")
@@ -19,7 +19,7 @@ def test_guards_and_node_api(rig_home):
         assert c.get("/api/state", headers={"host": "evil.example"}).status_code == 421
         assert c.post("/api/jobs", json={"command": "id"}).status_code == 403
 
-        auth = {"x-rigdeck-token": token}
+        auth = {"x-nodepulse-token": token}
         kinds = {k["kind"]: k["available"] for k in c.get("/api/providers").json()}
         assert kinds["ssh"] and kinds["local"] and kinds["slurm"] is False
 
@@ -37,15 +37,15 @@ def test_guards_and_node_api(rig_home):
         assert "gone" not in Inventory().nodes
 
 
-def test_plugin_registration(rig_home):
+def test_plugin_registration(np_home):
     class Fake:
         def __init__(self, node):
             self.node = node
 
     providers.register("fake", lambda node, pool, pw: Fake(node), "test provider")
     try:
-        from rigdeck.inventory import Node
-        from rigdeck.transport import Pool
+        from nodepulse.inventory import Node
+        from nodepulse.transport import Pool
 
         inv = Inventory()
         inv.add(Node(name="f1", kind="fake", host="x"))

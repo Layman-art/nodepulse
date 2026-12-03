@@ -25,8 +25,8 @@ from dataclasses import dataclass
 warnings.filterwarnings("ignore", message=".*DSA.*")  # noisy cryptography warning inside asyncssh
 import asyncssh  # noqa: E402
 
-from rigdeck import paths, providers  # noqa: E402
-from rigdeck.inventory import Inventory, Node  # noqa: E402
+from nodepulse import paths, providers  # noqa: E402
+from nodepulse.inventory import Inventory, Node  # noqa: E402
 
 
 # ───────────────────────────────────────────────────────────── wire log (transparency)
@@ -270,8 +270,8 @@ class SSHTransport:
             except asyncssh.PermissionDenied as e:
                 wire.log(self.node.name, "auth", f"permission denied ({self.node.address})")
                 raise AuthError(
-                    f"{self.node.name}: key rejected. Run `rigdeck node bootstrap {self.node.name}` "
-                    f"(asks the password once) or paste `rigdeck key show` into the server's authorized_keys."
+                    f"{self.node.name}: key rejected. Run `nodepulse node bootstrap {self.node.name}` "
+                    f"(asks the password once) or paste `nodepulse key show` into the server's authorized_keys."
                 ) from e
             except (OSError, asyncssh.Error) as e:
                 wire.log(self.node.name, "error", f"connect {self.node.address}: {e}")

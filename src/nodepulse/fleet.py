@@ -13,9 +13,9 @@ import contextlib
 import time
 from collections import deque
 
-from rigdeck import probes
-from rigdeck.inventory import Inventory, Node
-from rigdeck.transport import Pool, Transport, TransportError, powershell, wire
+from nodepulse import probes
+from nodepulse.inventory import Inventory, Node
+from nodepulse.transport import Pool, Transport, TransportError, powershell, wire
 
 HISTORY = 300  # samples kept per node (~5 min at 1 Hz)
 
@@ -79,6 +79,11 @@ class NodeState:
             "name": n.name, "kind": n.kind, "address": n.address, "os": n.os, "tags": n.tags,
             "status": self.status, "error": self.error, "since": self.since, "facts": self.facts,
             "rtt_ms": self.rtt_ms, "frames": self.frames,
+            "safety": {
+                "max_cpu_threads": n.max_cpu_threads,
+                "min_free_ram_gb": n.min_free_ram_gb,
+                "max_gpu_temp": n.max_gpu_temp,
+            },
         }  # fmt: skip
 
     def to_json(self, with_history: bool = False) -> dict:
@@ -134,7 +139,7 @@ class Fleet:
             st.set_status("disabled")
             return
         if node.kind == "demo":
-            from rigdeck.demo import run_demo_node
+            from nodepulse.demo import run_demo_node
 
             self._tasks[node.name] = asyncio.create_task(run_demo_node(self, st))
         else:
@@ -207,7 +212,7 @@ class Fleet:
     async def _rtt_loop(self, t: Transport, st: NodeState):
         while True:
             with contextlib.suppress(Exception):
-                r = await t.run("echo rigdeck", timeout=10, quiet=True)
+                r = await t.run("echo nodepulse", timeout=10, quiet=True)
                 st.rtt_ms = r.ms
             await asyncio.sleep(5)
 
@@ -222,3 +227,10 @@ class Fleet:
 
     def latest_gpus(self) -> dict[str, list[dict]]:
         return {n: (s.latest or {}).get("gpus", []) for n, s in self.states.items() if s.status == "up"}
+
+    def latest_nodes(self) -> dict[str, dict]:
+        return {
+            n: {"snap": s.latest, "facts": s.facts, "node": s.node}
+            for n, s in self.states.items()
+            if s.status == "up"
+        }

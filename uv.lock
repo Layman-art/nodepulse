@@ -458,6 +458,54 @@ wheels = [
 ]
 
 [[package]]
+name = "nodepulse"
+version = "0.3.0"
+source = { editable = "." }
+dependencies = [
+    { name = "asyncssh" },
+    { name = "fastapi" },
+    { name = "tomli-w" },
+    { name = "uvicorn" },
+    { name = "websockets" },
+]
+
+[package.optional-dependencies]
+app = [
+    { name = "pywebview" },
+]
+mcp = [
+    { name = "mcp" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "httpx" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "asyncssh", specifier = ">=2.14" },
+    { name = "fastapi", specifier = ">=0.110" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2" },
+    { name = "pywebview", marker = "extra == 'app'", specifier = ">=5" },
+    { name = "tomli-w", specifier = ">=1.0" },
+    { name = "uvicorn", specifier = ">=0.29" },
+    { name = "websockets", specifier = ">=12" },
+]
+provides-extras = ["mcp", "app"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "httpx", specifier = ">=0.27" },
+    { name = "pytest", specifier = ">=8" },
+    { name = "pytest-asyncio", specifier = ">=0.23" },
+    { name = "ruff", specifier = ">=0.5" },
+]
+
+[[package]]
 name = "opentelemetry-api"
 version = "1.45.3"
 source = { registry = "https://pypi.org/simple" }
@@ -902,54 +950,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/22/f5/df4e9027acead3ecc63e50fe1e36aca1523e1719559c499951bb4b53188f/referencing-0.37.0.tar.gz", hash = "sha256:44aefc3142c5b842538163acb373e24cce6632bd54bdb01b21ad5863489f50d8", size = 78036, upload-time = "2025-10-13T15:30:48.871Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl", hash = "sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231", size = 26766, upload-time = "2025-10-13T15:30:47.625Z" },
-]
-
-[[package]]
-name = "rigdeck"
-version = "0.2.0"
-source = { editable = "." }
-dependencies = [
-    { name = "asyncssh" },
-    { name = "fastapi" },
-    { name = "tomli-w" },
-    { name = "uvicorn" },
-    { name = "websockets" },
-]
-
-[package.optional-dependencies]
-app = [
-    { name = "pywebview" },
-]
-mcp = [
-    { name = "mcp" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "httpx" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "asyncssh", specifier = ">=2.14" },
-    { name = "fastapi", specifier = ">=0.110" },
-    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2" },
-    { name = "pywebview", marker = "extra == 'app'", specifier = ">=5" },
-    { name = "tomli-w", specifier = ">=1.0" },
-    { name = "uvicorn", specifier = ">=0.29" },
-    { name = "websockets", specifier = ">=12" },
-]
-provides-extras = ["mcp", "app"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "httpx", specifier = ">=0.27" },
-    { name = "pytest", specifier = ">=8" },
-    { name = "pytest-asyncio", specifier = ">=0.23" },
-    { name = "ruff", specifier = ">=0.5" },
 ]
 
 [[package]]

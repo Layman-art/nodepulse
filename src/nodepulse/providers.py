@@ -1,8 +1,8 @@
 """Compute providers: the extension point for new kinds of compute.
 
 A node's `kind` (in nodes.toml) selects a provider. A provider turns a Node into a
-*transport* — the only thing the rest of rigdeck talks to. Monitoring, jobs, sweep,
-the deck and the MCP tools all work on any kind that implements this contract.
+*transport* — the only thing the rest of NodePulse talks to. Monitoring, jobs, sweep,
+the dashboard and the MCP tools all work on any kind that implements this contract.
 
 Built in
     local   the controller itself (/bin/sh)
@@ -14,36 +14,15 @@ Reserved (planned; register them here or from a plugin)
     kubernetes  a pod (`kubectl exec`) on a GPU node pool
     cloud       on-demand instances from a provider API (create → ssh → destroy)
 
-Transport contract (see LocalTransport / SSHTransport in transport.py)
-
-    node: Node
-    async run(cmd: str, timeout=30, quiet=False, label="") -> Result   # request/response
-    async stream(cmd: str, label="") -> Stream                         # long-lived stdout lines
-    async put_file(data: bytes, remote_path: str) -> None              # "~/..." relative to home
-    async close() -> None
-
-  Optional (enables code sync / result pull over SFTP):
-    async connection() -> asyncssh.SSHClientConnection
-
-  The node's `os` decides which probe/launcher scripts are sent through run()/stream():
-  "linux" | "darwin" (POSIX sh) or "windows" (PowerShell). A provider that is not a
-  shell at all can still fit by interpreting those scripts, or by returning frames in
-  the probe format (see probes.py) from stream().
-
 Writing a plugin package
 
     # pyproject.toml of your package
-    [project.entry-points."rigdeck.providers"]
-    mycloud = "my_pkg.rigdeck_plugin:setup"
+    [project.entry-points."nodepulse.providers"]
+    mycloud = "my_pkg.nodepulse_plugin:setup"
 
-    # my_pkg/rigdeck_plugin.py
+    # my_pkg/nodepulse_plugin.py
     def setup(register):
         register("mycloud", lambda node, pool, password: MyTransport(node), "My GPU cloud")
-
-    # nodes.toml
-    [nodes.big]
-    kind = "mycloud"
-    host = "instance-id-or-api-target"
 """
 
 from __future__ import annotations
@@ -53,7 +32,7 @@ from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from rigdeck.inventory import Node
+    from nodepulse.inventory import Node
 
 Factory = Callable[["Node", Any, "str | None"], Any]  # (node, pool, password) -> transport
 
@@ -78,13 +57,14 @@ def _load_plugins() -> None:
     if _plugins_loaded:
         return
     _plugins_loaded = True
-    for ep in entry_points(group="rigdeck.providers"):
-        try:
-            ep.load()(register)
-        except Exception as e:  # noqa: BLE001 — a broken plugin must not take the fleet down
-            import sys
+    for group in ("nodepulse.providers", "rigdeck.providers"):
+        for ep in entry_points(group=group):
+            try:
+                ep.load()(register)
+            except Exception as e:  # noqa: BLE001 — a broken plugin must not take the fleet down
+                import sys
 
-            print(f"rigdeck: provider plugin '{ep.name}' failed to load: {e}", file=sys.stderr)
+                print(f"nodepulse: provider plugin '{ep.name}' failed to load: {e}", file=sys.stderr)
 
 
 def factory_for(kind: str) -> Factory:

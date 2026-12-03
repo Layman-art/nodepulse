@@ -1,4 +1,4 @@
-/* rigdeck v0.2 — vanilla JS, no build step, no external dependencies.
+/* NodePulse — vanilla JS, no build step, no external dependencies.
    All server-supplied values are rendered via textContent (never innerHTML). */
 "use strict";
 
@@ -183,7 +183,7 @@ function computeAvailPill(hd, latest) {
   const hostMemTotal = latest?.mem?.total || hd.facts?.mem_total || 0;
   if (!gpus.length) {
     const cpu = latest?.cpu?.total ?? 0;
-    return cpu >= 75 ? { text: "高负载", cls: "is-warn" } : { text: "CPU 节点", cls: "is-ok" };
+    return cpu >= 75 ? { text: "CPU 高负载", cls: "is-warn" } : { text: "CPU 空闲", cls: "is-ok" };
   }
   if (gpus.length === 1 && gpus[0].unified) {
     return (gpus[0].util ?? 0) >= 20
@@ -228,11 +228,17 @@ function gpuTileBadge(g, vpct) {
   return { text: "空闲", cls: "is-idle", title: "" };
 }
 
+function safeThreadsHint(threads, override) {
+  if (override && override > 0) return `上限 ${override} 线程`;
+  if (!threads) return "自动预留系统核心";
+  const cap = threads <= 2 ? 1 : threads <= 4 ? threads - 1 : Math.max(2, Math.min(threads - 2, Math.floor(threads * 0.75)));
+  return `自动上限 ${cap} / ${threads} 线程`;
+}
+
 // ───────────────────────────────────────────────────────────── app state
 const S = {
   nodes: new Map(),
   jobs: new Map(),
-  wire: [],
   demo: false,
   interval: 1,
   view: "overview",
@@ -245,7 +251,7 @@ const S = {
   ws: null,
 };
 
-// ───────────────────────────────────────────────────────────── GPU tile component
+// ───────────────────────────────────────────────────────────── GPU & CPU/Mem tile components
 function makeGpuTileDom() {
   const label = h("span", { class: "gpu-label" });
   const util = h("span", { class: "gpu-util", text: "–" });
@@ -320,51 +326,145 @@ function updateGpuTileDom(dom, g, opts) {
   dom.badge.title = b.title || "";
 }
 
-function makeSpecMatrixDom() {
-  const fields = ["model", "os", "cpu", "mem", "net", "rtt"];
-  const labels = { model: "型号", os: "系统", cpu: "CPU", mem: "内存", net: "网络", rtt: "延迟" };
+// Prominent CPU + Memory dual progress bar strip (for multi-GPU cards)
+function makeSysStripDom() {
+  const cpuPct = h("b", { text: "–" });
+  const cpuSub = h("span", { class: "sys-meter-v", text: "–" });
+  const cpuBar = h("div", { class: "bar-fill bar-cpu" });
+
+  const memPct = h("b", { text: "–" });
+  const memSub = h("span", { class: "sys-meter-v", text: "–" });
+  const memBar = h("div", { class: "bar-fill bar-mem" });
+
+  const root = h(
+    "div",
+    { class: "sys-strip" },
+    h(
+      "div",
+      { class: "sys-meter" },
+      h("div", { class: "sys-meter-head" }, h("span", { class: "sys-meter-k" }, "CPU", cpuPct), cpuSub),
+      h("div", { class: "bar-track bar-track-sm" }, cpuBar),
+    ),
+    h(
+      "div",
+      { class: "sys-meter" },
+      h("div", { class: "sys-meter-head" }, h("span", { class: "sys-meter-k" }, "内存", memPct), memSub),
+      h("div", { class: "bar-track bar-track-sm" }, memBar),
+    ),
+  );
+  return { root, cpuPct, cpuSub, cpuBar, memPct, memSub, memBar };
+}
+
+function updateSysStripDom(dom, hd, latest) {
+  const f = hd.facts || {};
+  const cpu = latest?.cpu?.total;
+  const threads = f.threads || latest?.cpu?.cores?.length;
+  dom.cpuPct.textContent = cpu != null ? `${fmtNum(cpu)}%` : "–";
+  dom.cpuSub.textContent = threads ? `${threads}核${latest?.load ? ` · 负载 ${fmtNum(latest.load[0], 1)}` : ""}` : "–";
+  dom.cpuBar.style.width = `${Math.max(0, Math.min(100, cpu ?? 0)).toFixed(1)}%`;
+  dom.cpuBar.className = `bar-fill bar-cpu ${barLevelClass(cpu ?? 0)}`;
+
+  const m = latest?.mem;
+  if (m && m.total) {
+    const mp = (100 * m.used) / m.total;
+    const free = Math.max(0, m.total - m.used);
+    dom.memPct.textContent = `${Math.round(mp)}%`;
+    dom.memSub.textContent = `${fmtGB(m.used, 1)} / ${fmtGB(m.total, 0)} GB · 剩 ${fmtGB(free, free >= 10 * GiB ? 0 : 1)}G`;
+    dom.memBar.style.width = `${Math.max(0, Math.min(100, mp)).toFixed(1)}%`;
+    dom.memBar.className = `bar-fill bar-mem ${barLevelClass(mp)}`;
+  } else {
+    dom.memPct.textContent = "–";
+    dom.memSub.textContent = f.mem_total ? fmtBytes(f.mem_total) : "–";
+    dom.memBar.style.width = "0%";
+  }
+}
+
+// Right panel for single-GPU / Mac / CPU-only cards: CPU + Memory progress bars + compact specs
+function makeRightPanelDom(showCpuBar = true) {
+  const cpuPct = h("b", { text: "–" });
+  const cpuSub = h("span", { class: "mini-meter-sub", text: "–" });
+  const cpuBar = h("div", { class: "bar-fill bar-cpu" });
+
+  const memPct = h("b", { text: "–" });
+  const memSub = h("span", { class: "mini-meter-sub", text: "–" });
+  const memBar = h("div", { class: "bar-fill bar-mem" });
+
+  const barsRow = h("div", { class: "mini-bars" });
+  if (showCpuBar) {
+    barsRow.append(
+      h(
+        "div",
+        { class: "mini-meter" },
+        h("div", { class: "mini-meter-head" }, h("span", { class: "mini-meter-k" }, "CPU", cpuPct), cpuSub),
+        h("div", { class: "bar-track bar-track-sm" }, cpuBar),
+      ),
+    );
+  }
+  barsRow.append(
+    h(
+      "div",
+      { class: "mini-meter", style: showCpuBar ? "" : "grid-column: 1 / -1" },
+      h("div", { class: "mini-meter-head" }, h("span", { class: "mini-meter-k" }, "内存", memPct), memSub),
+      h("div", { class: "bar-track bar-track-sm" }, memBar),
+    ),
+  );
+
+  const fields = ["model", "os", "net", "rtt"];
+  const labels = { model: "型号", os: "系统", net: "网络", rtt: "延迟" };
   const map = {};
-  const root = h("div", { class: "spec-matrix" });
+  const specs = h("div", { class: "spec-matrix" });
   for (const k of fields) {
     const val = h("span", { class: "spec-v", text: "–" });
     map[k] = val;
-    root.append(h("div", { class: "spec-item" }, h("span", { class: "spec-k", text: labels[k] }), val));
+    specs.append(h("div", { class: "spec-item" }, h("span", { class: "spec-k", text: labels[k] }), val));
   }
-  return { root, map };
+
+  const root = h("div", { class: "right-panel" }, barsRow, specs);
+  return { root, cpuPct, cpuSub, cpuBar, memPct, memSub, memBar, map, showCpuBar };
 }
 
-function updateSpecMatrixDom(sm, hd, latest) {
+function updateRightPanelDom(rp, hd, latest) {
   const f = hd.facts || {};
-  const cpuModel = shortCpu(f.cpu);
-  sm.map.model.textContent = cpuModel;
-  sm.map.model.title = f.cpu || "";
-
-  const osTxt = shortOs(f.os || hd.os);
-  sm.map.os.textContent = osTxt;
-  sm.map.os.title = f.os || hd.os || "";
-
-  const cpuPct = latest?.cpu?.total;
+  const cpu = latest?.cpu?.total;
   const threads = f.threads || latest?.cpu?.cores?.length;
-  sm.map.cpu.textContent =
-    cpuPct != null ? `${fmtNum(cpuPct)}%${threads ? ` · ${threads}核` : ""}` : threads ? `${threads}核` : "–";
+  if (rp.showCpuBar) {
+    rp.cpuPct.textContent = cpu != null ? `${fmtNum(cpu)}%` : "–";
+    rp.cpuSub.textContent = threads ? `${threads}核` : "–";
+    rp.cpuBar.style.width = `${Math.max(0, Math.min(100, cpu ?? 0)).toFixed(1)}%`;
+    rp.cpuBar.className = `bar-fill bar-cpu ${barLevelClass(cpu ?? 0)}`;
+  }
 
   const m = latest?.mem;
-  sm.map.mem.textContent = m
-    ? `${fmtGB(m.used, 1)} / ${fmtGB(m.total, 0)} GB`
-    : f.mem_total
-      ? fmtBytes(f.mem_total)
-      : "–";
+  if (m && m.total) {
+    const mp = (100 * m.used) / m.total;
+    rp.memPct.textContent = `${Math.round(mp)}%`;
+    rp.memSub.textContent = `${fmtGB(m.used, 1)}/${fmtGB(m.total, 0)}G`;
+    rp.memBar.style.width = `${Math.max(0, Math.min(100, mp)).toFixed(1)}%`;
+    rp.memBar.className = `bar-fill bar-mem ${barLevelClass(mp)}`;
+  } else {
+    rp.memPct.textContent = "–";
+    rp.memSub.textContent = f.mem_total ? fmtBytes(f.mem_total) : "–";
+    rp.memBar.style.width = "0%";
+  }
+
+  const cpuModel = shortCpu(f.cpu);
+  rp.map.model.textContent = cpuModel;
+  rp.map.model.title = f.cpu || "";
+
+  const osTxt = shortOs(f.os || hd.os);
+  rp.map.os.textContent = osTxt;
+  rp.map.os.title = f.os || hd.os || "";
 
   const net = latest?.net;
-  sm.map.net.textContent = net ? `↓${fmtCompactRate(net.rx)} ↑${fmtCompactRate(net.tx)}` : "–";
-  sm.map.net.title = net ? `下载 ${fmtRate(net.rx)} / 上传 ${fmtRate(net.tx)}` : "";
+  rp.map.net.textContent = net ? `↓${fmtCompactRate(net.rx)} ↑${fmtCompactRate(net.tx)}` : "–";
+  rp.map.net.title = net ? `下载 ${fmtRate(net.rx)} / 上传 ${fmtRate(net.tx)}` : "";
 
   if (hd.kind === "local") {
-    sm.map.rtt.textContent = "本机直连";
+    rp.map.rtt.textContent = "本机直连";
   } else if (hd.rtt_ms != null) {
-    sm.map.rtt.textContent = `${fmtNum(hd.rtt_ms, 1)} ms`;
+    rp.map.rtt.textContent = `${fmtNum(hd.rtt_ms, 1)} ms`;
   } else {
-    sm.map.rtt.textContent = "–";
+    rp.map.rtt.textContent = "–";
   }
 }
 
@@ -388,7 +488,6 @@ class NodeCard {
       fCpu: q(".f-cpu b"),
       fMem: q(".f-mem b"),
       fFree: q(".f-free"),
-      runBtn: q(".card-run"),
       detailBtn: q(".card-detail"),
     };
 
@@ -402,10 +501,6 @@ class NodeCard {
     this.r.detailBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       openDetail(this.h.name);
-    });
-    this.r.runBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      jumpToRun(this.h.name);
     });
     this.r.reconnect.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -429,7 +524,6 @@ class NodeCard {
     this.r.tags.replaceChildren(...chips.map((t) => h("span", { class: "tag-chip", text: t })));
 
     this.r.reconnect.hidden = hd.status !== "down";
-    this.r.runBtn.hidden = hd.status !== "up" || hd.kind === "demo";
     this.dirty = true;
   }
 
@@ -458,18 +552,19 @@ class NodeCard {
         tiles.push(t);
         grid.append(t.root);
       }
-      this.r.body.append(grid);
-      this.parts = { tiles };
+      const sys = makeSysStripDom();
+      this.r.body.append(grid, sys.root);
+      this.parts = { tiles, sys };
     } else if (mode === "single") {
       const tile = makeGpuTileDom();
-      const spec = makeSpecMatrixDom();
-      this.r.body.append(h("div", { class: "split-panel" }, tile.root, spec.root));
-      this.parts = { tile, spec };
+      const right = makeRightPanelDom(true);
+      this.r.body.append(h("div", { class: "split-panel" }, tile.root, right.root));
+      this.parts = { tile, right };
     } else if (mode === "cpu-only") {
       const tile = makeGpuTileDom();
-      const spec = makeSpecMatrixDom();
-      this.r.body.append(h("div", { class: "split-panel" }, tile.root, spec.root));
-      this.parts = { tile, spec };
+      const right = makeRightPanelDom(false);
+      this.r.body.append(h("div", { class: "split-panel" }, tile.root, right.root));
+      this.parts = { tile, right };
     }
   }
 
@@ -478,12 +573,10 @@ class NodeCard {
     const hd = this.h;
     const L = this.latest;
 
-    // Availability pill
     const pill = computeAvailPill(hd, L);
     this.r.avail.textContent = pill.text;
     this.r.avail.className = `avail-pill ${pill.cls}`;
 
-    // Body
     if (hd.status !== "up" && !L) {
       this.ensureMode("placeholder");
       this.parts.msg.textContent =
@@ -506,6 +599,7 @@ class NodeCard {
             agpuCores: hd.facts?.agpu_cores,
           });
         });
+        updateSysStripDom(this.parts.sys, hd, L);
       } else if (gpus.length === 1) {
         this.ensureMode("single");
         updateGpuTileDom(this.parts.tile, gpus[0], {
@@ -513,7 +607,7 @@ class NodeCard {
           hostMemTotal,
           agpuCores: hd.facts?.agpu_cores,
         });
-        updateSpecMatrixDom(this.parts.spec, hd, L);
+        updateRightPanelDom(this.parts.right, hd, L);
       } else {
         this.ensureMode("cpu-only");
         const cpu = L?.cpu?.total;
@@ -525,18 +619,17 @@ class NodeCard {
         t.util.textContent = cpu != null ? `${fmtNum(cpu)}%` : "–";
         t.util.className = `gpu-util ${utilLevelClass(u)}`;
         t.barFill.style.width = `${Math.max(0, Math.min(100, u)).toFixed(1)}%`;
-        t.barFill.className = `bar-fill ${barLevelClass(u)}`;
+        t.barFill.className = `bar-fill bar-cpu ${barLevelClass(u)}`;
         t.memK.textContent = threads ? `${threads} 线程` : "处理器";
         t.memV.textContent = L?.load ? `负载 ${fmtNum(L.load[0], 2)}` : "无独立 GPU";
         t.meta.textContent = hd.address;
         t.meta.className = "gpu-meta";
         t.badge.textContent = u >= 75 ? "高负载" : u >= 25 ? "运行中" : "空闲";
         t.badge.className = `tile-badge ${u >= 25 ? "is-active" : "is-idle"}`;
-        updateSpecMatrixDom(this.parts.spec, hd, L);
+        updateRightPanelDom(this.parts.right, hd, L);
       }
     }
 
-    // Footer summary: CPU X% · 内存 Y% / 剩 Z GB
     const cpu = L?.cpu?.total;
     this.r.fCpu.textContent = cpu != null ? `${fmtNum(cpu)}%` : "–";
     const m = L?.mem;
@@ -568,7 +661,7 @@ function upsertNode(header, history) {
     card.latest = card.hist[card.hist.length - 1] || header.latest || null;
   }
   card.render();
-  refreshNodeSelects();
+  refreshJumpSelect();
   renderEmptyHint();
   if (S.detailNode === header.name) renderDetailDrawer();
 }
@@ -586,13 +679,21 @@ function renderTotals() {
   let vt = 0;
   let pw = 0;
   let hasPw = false;
+  let threads = 0;
+  let busyThreads = 0;
 
   for (const c of S.nodes.values()) {
     if (c.h.status === "disabled") continue;
     total++;
     if (c.h.status !== "up") continue;
     up++;
-    for (const g of c.latest?.gpus || []) {
+    const L = c.latest;
+    const t = c.h.facts?.threads || L?.cpu?.cores?.length || 0;
+    if (t > 0) {
+      threads += t;
+      if (L?.cpu?.total != null) busyThreads += (L.cpu.total / 100) * t;
+    }
+    for (const g of L?.gpus || []) {
       if (g.unified) continue;
       gpus++;
       vu += g.mem_used || 0;
@@ -613,6 +714,13 @@ function renderTotals() {
     $("#t-vram").replaceChildren(`${fmtGB(vu, 1)}`, h("small", { text: `/ ${fmtGB(vt, 0)} GB` }));
   } else {
     $("#fp-vram").hidden = true;
+  }
+
+  if (threads > 0) {
+    $("#fp-cpu").hidden = false;
+    $("#t-cpu").replaceChildren(`${Math.round((100 * busyThreads) / threads)}%`, h("small", { text: `/ ${threads}核` }));
+  } else {
+    $("#fp-cpu").hidden = true;
   }
 
   if (hasPw) {
@@ -638,19 +746,6 @@ function setView(name) {
 for (const btn of document.querySelectorAll(".nav-tab")) {
   btn.addEventListener("click", () => setView(btn.dataset.view));
 }
-
-function jumpToRun(nodeName) {
-  closeOverlays();
-  setView("jobs");
-  refreshNodeSelects();
-  if (nodeName) {
-    const sel = $("#j-node");
-    if ([...sel.options].some((o) => o.value === nodeName)) sel.value = nodeName;
-  }
-  $("#j-cmd").focus();
-}
-
-$("#btn-quick-run").addEventListener("click", () => jumpToRun(null));
 
 // ───────────────────────────────────────────────────────────── Device Detail Drawer
 function openDetail(name) {
@@ -702,10 +797,6 @@ function openAddModal() {
 
 $("#btn-add-node").addEventListener("click", openAddModal);
 $("#empty-add-btn").addEventListener("click", openAddModal);
-
-$("#d-run").addEventListener("click", () => {
-  if (S.detailNode) jumpToRun(S.detailNode);
-});
 
 $("#d-reconnect").addEventListener("click", () => {
   if (!S.detailNode) return;
@@ -782,11 +873,12 @@ function renderDetailDrawer() {
   const since = Math.max(0, Date.now() / 1000 - hd.since);
   $("#d-sub").textContent = `${statusStr}${hd.status === "up" ? ` · 已运行 ${fmtDurationZh(since)}` : ""} · ${hd.address}`;
 
-  $("#d-run").disabled = hd.status !== "up" || hd.kind === "demo";
-  $("#d-reconnect").hidden = hd.kind === "demo";
-  $("#d-remove").hidden = hd.kind === "local" || hd.kind === "demo";
+  const canReconnect = hd.kind !== "demo";
+  const canRemove = hd.kind !== "local" && hd.kind !== "demo";
+  $("#d-reconnect").hidden = !canReconnect;
+  $("#d-remove").hidden = !canRemove;
+  $("#d-actions").hidden = !canReconnect && !canRemove;
 
-  // Chart legend & no-signal overlay
   const ser = detailSeries(card);
   $("#d-legend").replaceChildren(
     ...ser.map((s) =>
@@ -800,7 +892,6 @@ function renderDetailDrawer() {
     $("#d-nosig-msg").textContent = hd.error || "建立连接后将自动绘制近 5 分钟趋势";
   }
 
-  // GPU detail list
   const gpus = L?.gpus || [];
   const hostMemTotal = L?.mem?.total || f.mem_total || 0;
   const gpuSec = $("#d-gpu-section");
@@ -875,15 +966,14 @@ function renderDetailDrawer() {
     );
   }
 
-  // Per-core CPU section
   const cores = L?.cpu?.cores || [];
   $("#d-cores-section").hidden = cores.length === 0;
   if (cores.length) {
     $("#d-cores-meta").textContent = `${cores.length} 线程 · 总占用 ${fmtNum(L?.cpu?.total)}%`;
   }
 
-  // System & connection specs
   const m = L?.mem;
+  const safety = hd.safety || {};
   const specRows = [
     ["操作系统", f.os || hd.os || "尚未识别"],
     ["连接地址", hd.address],
@@ -898,6 +988,11 @@ function renderDetailDrawer() {
     ],
     ["实时网络", L?.net ? `下载 ${fmtRate(L.net.rx)} · 上传 ${fmtRate(L.net.tx)}` : "–"],
     ["网络延迟", hd.kind === "local" ? "本机直连" : hd.rtt_ms != null ? `${fmtNum(hd.rtt_ms, 1)} ms` : "–"],
+    ["防崩溃 · CPU 保护", `低优先级 · ${safeThreadsHint(f.threads, safety.max_cpu_threads)}`],
+    [
+      "防崩溃 · 内存/温控",
+      `保留 ≥${safety.min_free_ram_gb ?? 2} GB 内存 · GPU 温控 ${safety.max_gpu_temp ?? 90}°C（显卡不限速）`,
+    ],
   ];
   if (L?.load) specRows.push(["系统负载", L.load.map((x) => fmtNum(x, 2)).join(" / ")]);
   if (m && m.swap_total) specRows.push(["交换分区", `${fmtBytes(m.swap_used)} / ${fmtBytes(m.swap_total)}`]);
@@ -934,7 +1029,6 @@ function drawDetailScope() {
   const X = (t) => x1 - ((now - t) / span) * (x1 - x0);
   const Y = (v) => y1 - (Math.max(0, Math.min(100, v)) / 100) * (y1 - y0);
 
-  // Horizontal grid lines
   ctx.lineWidth = 1;
   for (let j = 0; j <= 4; j++) {
     const y = Math.round(y0 + (j / 4) * (y1 - y0)) + 0.5;
@@ -990,7 +1084,6 @@ function drawDetailScope() {
   ctx.restore();
   ctx.setLineDash([]);
 
-  // Hover tooltip
   const tip = $("#d-tip");
   if (S.detailHoverX == null || S.detailHoverX < x0 || S.detailHoverX > x1 || !card.hist.length) {
     tip.hidden = true;
@@ -1096,23 +1189,6 @@ function refreshJumpSelect() {
   if (names.includes(cur)) sel.value = cur;
 }
 
-function refreshNodeSelects() {
-  refreshJumpSelect();
-  const sel = $("#j-node");
-  const cur = sel.value;
-  const names = [...S.nodes.values()]
-    .filter((v) => v.h.kind !== "demo" && v.h.status !== "disabled")
-    .map((v) => v.h.name);
-  const want = ["auto", ...names];
-  const have = [...sel.options].map((o) => o.value);
-  if (want.join("|") === have.join("|")) return;
-  sel.replaceChildren(
-    h("option", { value: "auto", text: "自动选择最空闲 GPU" }),
-    ...names.map((n) => h("option", { value: n, text: n })),
-  );
-  if (want.includes(cur)) sel.value = cur;
-}
-
 $("#addnode").addEventListener("submit", async (e) => {
   e.preventDefault();
   const res = $("#a-result");
@@ -1152,7 +1228,7 @@ $("#addnode").addEventListener("submit", async (e) => {
       $("#a-port").value = "22";
     } else if (r.needs_key) {
       res.replaceChildren(
-        h("span", { text: `已保存「${name}」，但目标设备尚未信任 rigdeck 公钥，请任选以下方式完成授权：` }),
+        h("span", { text: `已保存「${name}」，但目标设备尚未信任 NodePulse 公钥，请任选以下方式完成授权：` }),
         h("span", { text: "1) 将下方公钥粘贴至云平台 SSH 密钥设置或服务器的 ~/.ssh/authorized_keys，然后再次点击「连接并保存」：" }),
         h("pre", { text: r.public_key }),
         h("span", { text: "2) 或在本机终端执行下方命令（仅提示输入一次密码，自动安装密钥）：" }),
@@ -1169,7 +1245,7 @@ $("#addnode").addEventListener("submit", async (e) => {
   }
 });
 
-// ───────────────────────────────────────────────────────────── Jobs view
+// ───────────────────────────────────────────────────────────── Jobs Monitor view
 function renderJobs() {
   const body = $("#jobs-body");
   const jobs = [...S.jobs.values()].sort((a, b) => b.created - a.created).slice(0, 50);
@@ -1185,7 +1261,13 @@ function renderJobs() {
       h(
         "tr",
         { class: "jobs-empty" },
-        h("td", { colSpan: 7, text: "暂无任务记录。你可以在上方直接派发任务，或在终端执行 rigdeck run。" }),
+        h(
+          "td",
+          {
+            colSpan: 7,
+            text: "暂无运行中的任务。直接告诉你的 AI 助手需要执行的训练或计算任务，它会自动挑选健康空闲的 GPU / CPU 设备并在此处实时展示进度与日志。",
+          },
+        ),
       ),
     );
     return;
@@ -1196,13 +1278,15 @@ function renderJobs() {
       const stLabel =
         (JOB_STATUS_ZH[j.status] || j.status) +
         (j.exit_code != null && j.status !== "done" ? ` (${j.exit_code})` : "");
+      const hasGpu = Boolean(j.gpus);
+      const resLabel = hasGpu ? `GPU ${j.gpus}` : "CPU";
       const tr = h(
         "tr",
         { "data-status": j.status, "aria-selected": String(S.selJob === j.id), tabIndex: 0 },
         h("td", {}, h("span", { class: `job-pill st-${j.status}`, text: stLabel })),
         h("td", { class: "j-id", text: j.id }),
         h("td", { text: j.node }),
-        h("td", { text: j.gpus || "–" }),
+        h("td", {}, h("span", { class: `res-chip ${hasGpu ? "is-gpu" : "is-cpu"}`, text: resLabel })),
         h("td", { class: "j-cmd", text: j.command, title: j.command }),
         h("td", { text: fmtAgoZh(Date.now() / 1000 - j.created) }),
         h(
@@ -1280,38 +1364,9 @@ async function pollLog() {
       pre.textContent = "（暂无日志输出）";
     }
   } catch (e) {
-    $("#log-text").textContent += `\n[rigdeck] 读取日志失败：${e.message}\n`;
+    $("#log-text").textContent += `\n[NodePulse] 读取日志失败：${e.message}\n`;
   }
 }
-
-$("#launch").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const btn = $("#j-run");
-  const err = $("#j-error");
-  err.hidden = true;
-  btn.disabled = true;
-  btn.textContent = $("#j-sync").value.trim() ? "上传并启动..." : "启动中...";
-  try {
-    const j = await api("/api/jobs", {
-      method: "POST",
-      body: JSON.stringify({
-        node: $("#j-node").value,
-        command: $("#j-cmd").value,
-        gpus: $("#j-gpus").value.trim() || "auto",
-        workdir: $("#j-wd").value.trim(),
-        sync: $("#j-sync").value.trim(),
-      }),
-    });
-    upsertJob(j);
-    selectJob(j.id);
-  } catch (ex) {
-    err.textContent = ex.message;
-    err.hidden = false;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "开始运行";
-  }
-});
 
 $("#log-kill").addEventListener("click", () => {
   const j = S.jobs.get(S.selJob);
@@ -1362,7 +1417,7 @@ function addWire(entries) {
 async function api(path, opts = {}) {
   const r = await fetch(path, {
     ...opts,
-    headers: { "content-type": "application/json", "x-rigdeck-token": TOKEN, ...(opts.headers || {}) },
+    headers: { "content-type": "application/json", "x-nodepulse-token": TOKEN, ...(opts.headers || {}) },
   });
   const text = await r.text();
   let body;
@@ -1426,7 +1481,7 @@ function handle(m) {
         S.nodes.delete(m.node);
       }
       if (S.detailNode === m.node) closeOverlays();
-      refreshNodeSelects();
+      refreshJumpSelect();
       renderEmptyHint();
       renderTotals();
       break;

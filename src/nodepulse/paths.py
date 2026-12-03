@@ -1,6 +1,10 @@
-"""Every piece of rigdeck state lives in ONE directory: ~/.rigdeck (override with RIGDECK_HOME).
+"""Every piece of NodePulse state lives in ONE directory: ~/.nodepulse (override with NODEPULSE_HOME).
 
-~/.rigdeck/
+Backward compatibility: if NODEPULSE_HOME is unset and ~/.nodepulse does not exist yet,
+an existing ~/.rigdeck directory (or RIGDECK_HOME env var) is reused automatically so
+previously paired SSH keys, nodes.toml, known_hosts and jobs.db keep working seamlessly.
+
+~/.nodepulse/
     nodes.toml          inventory (human-editable)
     keys/id_ed25519     dedicated SSH key (your ~/.ssh is never touched)
     known_hosts         host keys pinned on first contact (TOFU)
@@ -15,7 +19,13 @@ from pathlib import Path
 
 
 def home() -> Path:
-    p = Path(os.environ.get("RIGDECK_HOME", Path.home() / ".rigdeck")).expanduser()
+    env = os.environ.get("NODEPULSE_HOME") or os.environ.get("RIGDECK_HOME")
+    if env:
+        p = Path(env).expanduser()
+    else:
+        primary = Path.home() / ".nodepulse"
+        legacy = Path.home() / ".rigdeck"
+        p = legacy if (not primary.exists() and legacy.exists()) else primary
     p.mkdir(mode=0o700, parents=True, exist_ok=True)
     if p.stat().st_mode & 0o077:
         p.chmod(0o700)  # may have been created by a job dir with the default umask

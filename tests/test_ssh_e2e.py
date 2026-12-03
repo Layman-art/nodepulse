@@ -2,15 +2,15 @@ import asyncio
 
 import pytest
 
-from rigdeck import paths
-from rigdeck.bootstrap import bootstrap, ensure_key
-from rigdeck.cli import sample_once
-from rigdeck.inventory import Inventory, Node
-from rigdeck.jobs import JobRunner, JobStore
-from rigdeck.transport import AuthError, Pool, TransportError, wire
+from nodepulse import paths
+from nodepulse.bootstrap import bootstrap, ensure_key
+from nodepulse.cli import sample_once
+from nodepulse.inventory import Inventory, Node
+from nodepulse.jobs import JobRunner, JobStore
+from nodepulse.transport import AuthError, Pool, TransportError, wire
 
 
-async def test_full_ssh_lifecycle(rig_home, ssh_server, tmp_path):
+async def test_full_ssh_lifecycle(np_home, ssh_server, tmp_path):
     port, remote_home, password = ssh_server
     inv = Inventory()
     inv.add(Node(name="box", host="127.0.0.1", port=port, user="tester"))
@@ -51,9 +51,9 @@ async def test_full_ssh_lifecycle(rig_home, ssh_server, tmp_path):
         (proj / "__pycache__" / "junk.pyc").write_text("x")
         runner = JobRunner(inv, pool, JobStore())
         job = await runner.submit("box", "python3 train.py", gpus="none", sync=str(proj))
-        assert job.workdir == "~/.rigdeck/work/proj"
-        assert (remote_home / ".rigdeck/work/proj/pkg/data.txt").read_text() == "payload-42"
-        assert not (remote_home / ".rigdeck/work/proj/__pycache__").exists()
+        assert job.workdir == "~/.nodepulse/work/proj"
+        assert (remote_home / ".nodepulse/work/proj/pkg/data.txt").read_text() == "payload-42"
+        assert not (remote_home / ".nodepulse/work/proj/__pycache__").exists()
         for _ in range(50):
             job = await runner.refresh(job)
             if not job.active:
@@ -72,7 +72,7 @@ async def test_full_ssh_lifecycle(rig_home, ssh_server, tmp_path):
         await pool.close_all()
 
 
-async def test_host_key_change_is_refused(rig_home, ssh_server):
+async def test_host_key_change_is_refused(np_home, ssh_server):
     port, _, _ = ssh_server
     inv = Inventory()
     inv.add(Node(name="box", host="127.0.0.1", port=port, user="tester"))
@@ -87,8 +87,8 @@ async def test_host_key_change_is_refused(rig_home, ssh_server):
         await pool.close_all()
 
 
-async def test_sweep_fans_out_and_pull_brings_results_back(rig_home, ssh_server, tmp_path):
-    from rigdeck.sweep import run_sweep
+async def test_sweep_fans_out_and_pull_brings_results_back(np_home, ssh_server, tmp_path):
+    from nodepulse.sweep import run_sweep
 
     port, remote_home, password = ssh_server
     inv = Inventory()
@@ -121,10 +121,10 @@ async def test_sweep_fans_out_and_pull_brings_results_back(rig_home, ssh_server,
         starts = [i for k, i in events if k == "start"]
         assert {s["slot"] for s in starts} == {"box:0", "box:1"}
         assert max(s["running"] for s in starts) == 2  # both cards busy at once
-        outs = sorted((remote_home / ".rigdeck/work/exp/out").glob("r*.txt"))
+        outs = sorted((remote_home / ".nodepulse/work/exp/out").glob("r*.txt"))
         assert len(outs) == 5 and all("gpu=" in p.read_text() for p in outs)
 
-        # occupancy-aware auto placement: a card with a running rigdeck job is avoided
+        # occupancy-aware auto placement: a card with a running job is avoided
         long_job = await runner.submit("box", "sleep 5", gpus="0")
         auto = await runner.submit("box", "true", gpus="auto")
         assert auto.gpus == "1"
@@ -133,6 +133,6 @@ async def test_sweep_fans_out_and_pull_brings_results_back(rig_home, ssh_server,
         dest = tmp_path / "back"
         out, files, nbytes = await runner.pull(done[0], "out", str(dest))
         assert (dest / "out").is_dir() and len(list((dest / "out").glob("r*.txt"))) == 5
-        assert (dest / "rigdeck-job.log").exists() and files >= 6
+        assert (dest / "nodepulse-job.log").exists() and files >= 6
     finally:
         await pool.close_all()

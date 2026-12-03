@@ -1,12 +1,20 @@
-"""Parser tests using captured-format fixtures for each OS (no machine needed)."""
+"""Parser, safety guard, and scheduler unit tests (no remote machine needed)."""
 
-from rigdeck import probes
-from rigdeck.inventory import Node
-from rigdeck.jobs import Job, pick_gpu, unix_script, windows_script
+from nodepulse import paths, probes
+from nodepulse.inventory import Node
+from nodepulse.jobs import (
+    Job,
+    check_host_health,
+    pick_cpu_node,
+    pick_gpu,
+    safe_cpu_threads,
+    unix_script,
+    windows_script,
+)
 
 LINUX_A = """\
 noise from a login banner
-@@RIGDECK BEGIN 1764680000
+@@NODEPULSE BEGIN 1764680000
 @@cpu
 cpu  1000 0 500 8000 500 0 0 0 0 0
 cpu0 500 0 250 4000 250 0 0 0 0 0
@@ -25,11 +33,11 @@ SwapFree:        7000000 kB
 0, GPU-aaaa, NVIDIA GeForce RTX 5070, 87, 40, 9800, 12227, 66, 211.40, 250.00, 55, 2805, 3090, P2
 @@gpuproc
 GPU-aaaa, 4242, /usr/bin/python3, 9500
-@@RIGDECK END
+@@NODEPULSE END
 """
 
 LINUX_B = """\
-@@RIGDECK BEGIN 1764680001
+@@NODEPULSE BEGIN 1764680001
 @@cpu
 cpu  1600 0 700 8600 600 0 0 0 0 0
 cpu0 900 0 350 4100 300 0 0 0 0 0
@@ -47,11 +55,11 @@ SwapFree:        7000000 kB
 @@gpu
 0, GPU-aaaa, NVIDIA GeForce RTX 5070, 91, 41, 9810, 12227, 67, [N/A], [N/A], [N/A], 2805, 3090, P2
 @@gpuproc
-@@RIGDECK END
+@@NODEPULSE END
 """
 
 WIN_A = """\
-@@RIGDECK BEGIN 1764680000
+@@NODEPULSE BEGIN 1764680000
 @@wcpu
 0|9000000|100000000
 1|5000000|100000000
@@ -65,11 +73,11 @@ Loopback Pseudo-Interface 1|999|999
 0, GPU-bbbb, NVIDIA GeForce RTX 4060 Laptop GPU, 12, 3, 700, 8188, 51, 14.20, 115.00, [N/A], 1500, 3105, P8
 @@gpuproc
 GPU-bbbb, 777, C:\\Users\\me\\miniconda3\\python.exe, [N/A]
-@@RIGDECK END
+@@NODEPULSE END
 """
 
 WIN_B = """\
-@@RIGDECK BEGIN 1764680001
+@@NODEPULSE BEGIN 1764680001
 @@wcpu
 0|10000000|110000000
 1|5000000|110000000
@@ -78,7 +86,7 @@ _Total|7500000|110000000
 50331648|19000000
 @@wnet
 Intel[R] Ethernet Controller I226-V|3000|1500
-@@RIGDECK END
+@@NODEPULSE END
 """
 
 
@@ -125,13 +133,13 @@ def test_windows_raw_counters():
 def test_darwin_parsers():
     mc = probes.MetricsComputer("darwin", agpu_name="Apple M1 Pro GPU")
     text = "\n".join([
-        "@@RIGDECK BEGIN 1", "@@mtop", "Load Avg: 4.35, 2.81, 3.61",
+        "@@NODEPULSE BEGIN 1", "@@mtop", "Load Avg: 4.35, 2.81, 3.61",
         "CPU usage: 4.39% user, 5.12% sys, 90.49% idle", "@@vmstat",
         "Mach Virtual Memory Statistics: (page size of 16384 bytes)", "Pages wired down:   100.",
         "Pages purgeable:   10.", "Anonymous pages:   1000.", "Pages occupied by compressor:   50.",
         "@@mmem", "34359738368", "@@swap", "total = 1024.00M  used = 512.00M  free = 512.00M  (encrypted)",
         "@@agpu", '"Device Utilization %"=37', '"In use system memory"=1048576',
-        "@@mnet", "en0   1500  <Link#11>   aa:bb:cc:dd:ee:ff  10  0  5000  20  0  7000  0", "@@RIGDECK END",
+        "@@mnet", "en0   1500  <Link#11>   aa:bb:cc:dd:ee:ff  10  0  5000  20  0  7000  0", "@@NODEPULSE END",
     ])  # fmt: skip
     (f,) = _frames(text)
     s = mc.compute(f, 1.0)
@@ -159,38 +167,111 @@ def test_nvidia_error_lines_are_skipped():
     )
 
 
-def test_pick_gpu_prefers_idle_and_respects_vram():
+def test_pick_gpu_prefers_idle_respects_vram_and_guards():
     G = 1024**3
     view = {
-        "desk": [{"index": 0, "util": 95, "mem_used": 10 * G, "mem_total": 12 * G}],
-        "laptop": [{"index": 0, "util": 5, "mem_used": 1 * G, "mem_total": 8 * G}],
+        "desk": [{"index": 0, "util": 95, "mem_used": 10 * G, "mem_total": 12 * G, "temp": 78}],
+        "laptop": [{"index": 0, "util": 5, "mem_used": 1 * G, "mem_total": 8 * G, "temp": 55}],
+        "hotbox": [{"index": 0, "util": 0, "mem_used": 0, "mem_total": 24 * G, "temp": 93}],
         "mac": [{"index": 0, "util": 0, "mem_used": 0, "mem_total": None, "unified": True}],
     }
+    # Overheating hotbox (>=90C) is skipped; laptop wins over desk
     assert pick_gpu(view) == ("laptop", 0)
     assert pick_gpu(view, min_free=7.5 * G) is None
     assert pick_gpu(view, only="desk") == ("desk", 0)
+    # Host in unhealthy set (e.g. critically low host RAM) is skipped
+    assert pick_gpu(view, unhealthy={"laptop"}) == ("desk", 0)
 
 
-def test_job_scripts():
+def test_host_crash_prevention_guards_allow_100pct_gpu():
+    G = 1024**3
+    node = Node(name="desk", min_free_ram_gb=2.0, max_gpu_temp=90)
+    # GPU at 100% utilization with healthy RAM and 78°C is allowed!
+    healthy_snap = {
+        "mem": {"total": 32 * G, "used": 20 * G},
+        "gpus": [{"index": 0, "util": 100, "temp": 78}],
+    }
+    assert check_host_health(healthy_snap, node, gpus="0") is None
+
+    # Critically low host RAM (< 2 GB free) is rejected to prevent OOM crash
+    low_ram_snap = {
+        "mem": {"total": 32 * G, "used": 31 * G},
+        "gpus": [{"index": 0, "util": 0, "temp": 40}],
+    }
+    assert check_host_health(low_ram_snap, node, gpus="0") is not None
+
+    # Critical thermal runaway (>= 90°C) is rejected
+    overheat_snap = {
+        "mem": {"total": 32 * G, "used": 10 * G},
+        "gpus": [{"index": 0, "util": 100, "temp": 92}],
+    }
+    assert check_host_health(overheat_snap, node, gpus="0") is not None
+
+
+def test_safe_cpu_threads_and_pick_cpu_node():
+    assert safe_cpu_threads(24) == 18
+    assert safe_cpu_threads(20) == 15
+    assert safe_cpu_threads(10) == 7
+    assert safe_cpu_threads(4) == 3
+    assert safe_cpu_threads(2) == 1
+    assert safe_cpu_threads(24, override=12) == 12
+
+    G = 1024**3
+    nodes_info = {
+        "saturated": {
+            "node": Node(name="saturated"),
+            "snap": {"cpu": {"total": 92}, "mem": {"total": 32 * G, "used": 10 * G}},
+            "facts": {"threads": 32},
+        },
+        "oom_risk": {
+            "node": Node(name="oom_risk"),
+            "snap": {"cpu": {"total": 5}, "mem": {"total": 16 * G, "used": 15 * G}},
+            "facts": {"threads": 16},
+        },
+        "healthy": {
+            "node": Node(name="healthy"),
+            "snap": {"cpu": {"total": 15}, "mem": {"total": 32 * G, "used": 12 * G}},
+            "facts": {"threads": 24},
+        },
+    }
+    assert pick_cpu_node(nodes_info) == "healthy"
+
+
+def test_job_scripts_include_crash_guards():
     n = Node(name="desk", env_setup="conda activate torch")
     j = Job(
         id="abcd1234",
         node="desk",
         command="python train.py --lr 3e-4",
-        workdir="~/.rigdeck/work/p",
+        workdir="~/.nodepulse/work/p",
         gpus="1",
         created=0,
     )
-    u = unix_script(j, n)
+    u = unix_script(j, n, cpu_threads=16, safe=True)
     assert (
-        'cd "$HOME/.rigdeck/work/p"' in u
+        'cd "$HOME/.nodepulse/work/p"' in u
         and "export CUDA_VISIBLE_DEVICES=1" in u
+        and "renice -n 10 $$" in u
+        and "/proc/self/oom_score_adj" in u
+        and 'export OMP_NUM_THREADS="${OMP_NUM_THREADS:-16}"' in u
         and u.rstrip().endswith("--lr 3e-4")
     )
-    w = windows_script(j, n)
+    w = windows_script(j, n, cpu_threads=16, safe=True)
     assert (
-        'cd /d "%USERPROFILE%\\.rigdeck\\work\\p"' in w and "set CUDA_VISIBLE_DEVICES=1" in w and "\r\n" in w
+        'cd /d "%USERPROFILE%\\.nodepulse\\work\\p"' in w
+        and "set CUDA_VISIBLE_DEVICES=1" in w
+        and "if not defined OMP_NUM_THREADS set OMP_NUM_THREADS=16" in w
+        and "\r\n" in w
     )
+
+
+def test_legacy_rigdeck_home_fallback(tmp_path, monkeypatch):
+    monkeypatch.delenv("NODEPULSE_HOME", raising=False)
+    monkeypatch.delenv("RIGDECK_HOME", raising=False)
+    monkeypatch.setattr(paths.Path, "home", staticmethod(lambda: tmp_path))
+    legacy = tmp_path / ".rigdeck"
+    legacy.mkdir(mode=0o700)
+    assert paths.home() == legacy
 
 
 def test_windows_probe_fits_cmd_line_limit():

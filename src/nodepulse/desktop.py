@@ -1,6 +1,6 @@
-"""Native Mac window for the deck: `rigdeck app`, or rigdeck.app in /Applications.
+"""Native Mac window for NodePulse: `nodepulse app`, or NodePulse.app in /Applications.
 
-Starts the deck server in a background thread (unless one is already answering on the
+Starts the server in a background thread (unless one is already answering on the
 port), then shows it in a WKWebView window. Closing the window or Cmd-Q stops the
 server this process started. Jobs on the nodes keep running; they are detached there.
 """
@@ -24,14 +24,14 @@ def _alive(port: int) -> bool:
 
 
 def _brand_process() -> None:
-    """Menu-bar name and Dock icon: show 'rigdeck', not 'Python'."""
+    """Menu-bar name and Dock icon: show 'NodePulse', not 'Python'."""
     try:
         from AppKit import NSApplication, NSImage
         from Foundation import NSBundle
 
         info = NSBundle.mainBundle().infoDictionary()
         if info is not None:
-            info["CFBundleName"] = "rigdeck"
+            info["CFBundleName"] = "NodePulse"
         if ICON.exists():
             NSApplication.sharedApplication().setApplicationIconImage_(
                 NSImage.alloc().initWithContentsOfFile_(str(ICON))
@@ -50,24 +50,24 @@ def run_app(port: int = 7310, interval: float = 1.0) -> int:
     if not _alive(port):
         import uvicorn
 
-        from rigdeck.inventory import Inventory
-        from rigdeck.server import create_app
+        from nodepulse.inventory import Inventory
+        from nodepulse.server import create_app
 
         app = create_app(Inventory(), port, interval=interval)
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
-        thread = threading.Thread(target=server.run, name="rigdeck-server", daemon=True)
+        thread = threading.Thread(target=server.run, name="nodepulse-server", daemon=True)
         thread.start()
         deadline = time.time() + 20
         while not server.started:
             if not thread.is_alive() or time.time() > deadline:
                 raise SystemExit(
-                    f"rigdeck: the deck server could not start on 127.0.0.1:{port} (port in use?)"
+                    f"nodepulse: the server could not start on 127.0.0.1:{port} (port in use?)"
                 )
             time.sleep(0.05)
 
     _brand_process()
     webview.create_window(
-        "rigdeck", f"http://127.0.0.1:{port}/", width=1360, height=880, min_size=(860, 580),
+        "NodePulse", f"http://127.0.0.1:{port}/", width=1360, height=880, min_size=(860, 580),
         background_color="#0b0e14", text_select=True,
     )  # fmt: skip
     webview.start()

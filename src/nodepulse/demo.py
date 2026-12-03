@@ -1,5 +1,5 @@
-"""Demo mode (`rigdeck serve --demo`): synthetic nodes shaped like the real fleet,
-so the deck can be previewed before any SSH host is wired up. Clearly flagged in the UI.
+"""Demo mode (`nodepulse serve --demo`): synthetic nodes shaped like the real fleet,
+so the dashboard can be previewed before any SSH host is wired up. Clearly flagged in the UI.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import math
 import random
 import time
 
-from rigdeck.inventory import Node
+from nodepulse.inventory import Node
 
 GiB = 1024**3
 MiB = 1024**2
