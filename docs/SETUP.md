@@ -33,31 +33,66 @@ nodepulse node add desk --host <上面的 IP> --user <Windows 用户名>
 - 任务通过 `Win32_Process.Create` 以 `BelowNormal` 优先级启动：SSH 断开后不会被连带杀掉，且保持桌面流畅不卡死（GPU 依然可跑满 100%）。
 - 如果训练在 conda 环境里：`nodepulse node set desk env_setup="call C:\Users\me\miniconda3\Scripts\activate.bat torch"`。
 
-## Windows + WSL2
+## Windows + WSL2（Ubuntu 26.04 等）
 
-如果你的训练环境在 WSL2 里，推荐直接 SSH 进 WSL：
+如果你的训练环境在 WSL2（例如 Ubuntu 26.04）里，推荐直接 SSH 进 WSL：
 
-```bash
-# 在 WSL 里
-sudo apt install -y openssh-server
-sudo sed -i 's/^#\?Port .*/Port 2222/' /etc/ssh/sshd_config
-sudo service ssh start
-```
-
-Windows 11 22H2+ 建议在 `%UserProfile%\.wslconfig` 里开启镜像网络，这样 WSL 直接用 Windows 的 IP：
+1. 在 Windows 上创建或编辑 `%UserProfile%\.wslconfig`，开启镜像网络（让 WSL 直接共享 Windows 的局域网 IP）：
 
 ```ini
 [wsl2]
 networkingMode=mirrored
 ```
 
-然后 `wsl --shutdown` 重启 WSL，并在 Windows 防火墙放行 2222 端口。Mac 上：
+在 Windows PowerShell 重启 WSL：`wsl --shutdown`，然后重新打开 Ubuntu。
+
+2. 在 WSL Ubuntu 里安装并启动 OpenSSH（用 `2222` 端口，避免与 Windows 自带 22 端口冲突）：
 
 ```bash
-nodepulse node add laptop --host <Windows 的 IP> --port 2222 --user <WSL 用户名>
+sudo apt update && sudo apt install -y openssh-server
+sudo sed -i 's/^#\?Port .*/Port 2222/' /etc/ssh/sshd_config
+sudo sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+sudo systemctl enable --now ssh || sudo service ssh start
 ```
 
-在 WSL 里 `nvidia-smi` 可以直接用（Windows 驱动自动映射），NodePulse 的 GPU 监控和 `CUDA_VISIBLE_DEVICES` 都正常工作。
+3. 在 Windows 管理员 PowerShell 放行 2222 端口并查看局域网 IP：
+
+```powershell
+New-NetFirewallRule -DisplayName "WSL SSH 2222" -Direction Inbound -Protocol TCP -LocalPort 2222 -Action Allow
+ipconfig | findstr IPv4
+```
+
+4. 在 Mac 上接入（输一次 WSL 密码即可自动装好免密密钥）：
+
+```bash
+nodepulse node add win1 --host <Windows IP> --port 2222 --user <Ubuntu 用户名>
+```
+
+在 WSL 里 `nvidia-smi` 可直接使用（Windows 驱动自动透传），NodePulse 的 GPU 监控、CPU 监控与 `CUDA_VISIBLE_DEVICES` 都会正常工作。
+
+## Android 手机（Termux，如 Xiaomi 15 Ultra）
+
+1. 从 [F-Droid](https://f-droid.org/packages/com.termux/) 或 GitHub Releases 安装 **Termux**（不要用 Google Play 旧版）。
+2. 打开 Termux，安装并启动 OpenSSH（Termux 默认端口 `8022`）：
+
+```bash
+pkg update && pkg upgrade -y
+pkg install -y openssh
+passwd                 # 设置一次 SSH 密码（仅首次配对用）
+whoami                 # 记下用户名，如 u0_a321
+ifconfig               # 或在手机「WLAN 详情」里查看局域网 IP
+termux-wake-lock       # 防止锁屏后后台断连
+sshd                   # 启动 SSH 服务（监听 8022 端口）
+```
+
+3. 在小米 HyperOS 设置中将 Termux 设为「省电策略 → 无限制」并开启「自启动」，避免后台被杀。
+4. 在 Mac 上接入：
+
+```bash
+nodepulse node add mi15u --host <手机 IP> --port 8022 --user <whoami 输出> --tag android
+```
+
+> 手机非 root 环境下 Android 会限制读取 `/proc/stat`，NodePulse 已内置兼容回退，可正常展示 Android 版本、芯片型号、内存及 Termux 侧 CPU 占用，并可跑 Python / llama.cpp 等轻量 CPU 任务。
 
 ## Linux
 

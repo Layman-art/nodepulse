@@ -274,6 +274,23 @@ def test_legacy_rigdeck_home_fallback(tmp_path, monkeypatch):
     assert paths.home() == legacy
 
 
+def test_android_termux_fallback():
+    mc = probes.MetricsComputer("linux")
+    text = "\n".join([
+        "@@NODEPULSE BEGIN 1764680000",
+        "@@acpu",
+        "18.5",
+        "@@mem",
+        "MemTotal:       16384000 kB",
+        "MemAvailable:   10000000 kB",
+        "@@NODEPULSE END",
+    ])
+    (f,) = _frames(text)
+    s = mc.compute(f, 1.0)
+    assert s["cpu"] == {"total": 18.5, "cores": []}
+    assert s["mem"]["used"] == (16384000 - 10000000) * 1024
+
+
 def test_windows_probe_fits_cmd_line_limit():
     # cmd.exe caps a command line at 8191 chars; the encoded probe must stay below it.
     assert len(probes.probe_command("windows", 1.0)) < 8000

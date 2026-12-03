@@ -41,12 +41,18 @@ MIB = 1024 * 1024
 def _linux_probe(interval: float) -> str:
     return f"""export LC_ALL=C
 NV=0; command -v nvidia-smi >/dev/null 2>&1 && NV=1
+STAT=0; [ -r /proc/stat ] && STAT=1
+NC=$(nproc 2>/dev/null || echo 1)
 while :; do
   echo "@@NODEPULSE BEGIN $(date +%s)"
-  echo "@@cpu"; grep '^cpu' /proc/stat
-  echo "@@mem"; grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
-  echo "@@load"; cat /proc/loadavg
-  echo "@@net"; tail -n +3 /proc/net/dev
+  if [ $STAT = 1 ]; then
+    echo "@@cpu"; grep '^cpu' /proc/stat 2>/dev/null
+  else
+    echo "@@acpu"; ps -eo pcpu 2>/dev/null | awk -v n="$NC" 'NR>1{{s+=$1}} END{{printf "%.1f\\n", (n>0?s/n:s)}}'
+  fi
+  echo "@@mem"; grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
+  echo "@@load"; cat /proc/loadavg 2>/dev/null
+  echo "@@net"; tail -n +3 /proc/net/dev 2>/dev/null
   if [ $NV = 1 ]; then
     echo "@@gpu"; {NV_QUERY} 2>&1
     echo "@@gpuproc"; {NV_APPS} 2>/dev/null
@@ -105,12 +111,27 @@ while($true){{
 
 def _linux_facts() -> str:
     return f"""export LC_ALL=C
-echo "hostname=$(hostname)"
-. /etc/os-release 2>/dev/null; echo "os=${{PRETTY_NAME:-Linux}} ($(uname -r))"
-echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
-echo "threads=$(nproc)"
+HN=$(hostname 2>/dev/null)
+if command -v getprop >/dev/null 2>&1; then
+  MKT=$(getprop ro.product.marketname 2>/dev/null)
+  [ -z "$MKT" ] && MKT=$(getprop ro.product.model 2>/dev/null)
+  [ -z "$HN" ] || [ "$HN" = "localhost" ] && [ -n "$MKT" ] && HN="$MKT"
+  AV=$(getprop ro.build.version.release 2>/dev/null)
+  OS_STR="Android ${{AV:-Linux}}${{MKT:+ ($MKT)}}"
+else
+  . /etc/os-release 2>/dev/null
+  OS_STR="${{PRETTY_NAME:-Linux}} ($(uname -r))"
+fi
+CPU=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')
+[ -z "$CPU" ] && command -v getprop >/dev/null 2>&1 && CPU=$(getprop ro.soc.model 2>/dev/null)
+[ -z "$CPU" ] && CPU=$(grep -m1 -E '^(Hardware|Processor)' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')
+[ -z "$CPU" ] && CPU=$(uname -m)
+echo "hostname=${{HN:-linux}}"
+echo "os=$OS_STR"
+echo "cpu=$CPU"
+echo "threads=$(nproc 2>/dev/null || echo 1)"
 echo "cores=$(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
-echo "mem_kb=$(awk '/^MemTotal:/{{print $2}}' /proc/meminfo)"
+echo "mem_kb=$(awk '/^MemTotal:/{{print $2}}' /proc/meminfo 2>/dev/null)"
 grep -qi microsoft /proc/version 2>/dev/null && echo "wsl=1"
 command -v nvidia-smi >/dev/null 2>&1 && {NV_FACTS} 2>/dev/null | sed 's/, /|/g; s/^/gpu=/'
 true"""
@@ -311,6 +332,10 @@ class MetricsComputer:
         }
         if self.os == "linux":
             snap["cpu"] = self._linux_cpu(s.get("cpu", []))
+            if snap["cpu"] is None and s.get("acpu"):
+                v = _num(s["acpu"][0])
+                if v is not None:
+                    snap["cpu"] = {"total": max(0.0, min(100.0, v)), "cores": []}
             snap["mem"] = self._linux_mem(s.get("mem", []))
             load = s.get("load", [""])[0].split()
             snap["load"] = [_num(x) for x in load[:3]] if len(load) >= 3 else None
