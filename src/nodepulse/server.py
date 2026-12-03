@@ -26,6 +26,15 @@ from nodepulse.bootstrap import connect_and_describe, ensure_key
 from nodepulse.fleet import Fleet
 from nodepulse.inventory import Inventory, Node
 from nodepulse.jobs import JobRunner, JobStore
+from nodepulse.slurm import (
+    CreateInstance,
+    NoteBody,
+    SlurmService,
+    SlurmSettings,
+    import_from_research_compute,
+    open_service,
+    unconfigured_overview,
+)
 from nodepulse.transport import AuthError, Pool, TransportError, wire
 
 WEB = Path(__file__).parent / "web"
@@ -68,6 +77,26 @@ class JobRequest(BaseModel):
     force: bool = False
 
 
+class SlurmConfigRequest(BaseModel):
+    host: str
+    port: int = 22
+    username: str
+    private_key: str
+    passphrase_file: str = ""
+    known_hosts: str = "known_hosts"
+    timeout: float = 15.0
+    bind_interface: str = ""
+    slurm_bin: str
+    remote_root: str
+    partitions: list[str] | str = []
+    poll_seconds: float = 20.0
+
+
+class SlurmImportRequest(BaseModel):
+    source: str = ""
+    include_history: bool = True
+
+
 def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = False,
                allowed_hosts: set[str] | None = None) -> FastAPI:  # fmt: skip
     pool = Pool(inv)
@@ -77,6 +106,81 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
     token = load_token()
     hosts = allowed_hosts or {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
     tasks: list[asyncio.Task] = []
+    slurm_ref: dict = {"svc": None, "mtime": 0.0}
+
+    def slurm_payload() -> dict:
+        svc = slurm_ref["svc"]
+        return svc.overview() if svc is not None else unconfigured_overview()
+
+    def publish_slurm() -> None:
+        svc = slurm_ref["svc"]
+        fleet.set_slurm_meta(svc.node_meta_map() if svc is not None else {})
+        fleet._publish({"type": "slurm", "data": slurm_payload()})
+
+    async def reload_slurm_service() -> SlurmService | None:
+        old = slurm_ref["svc"]
+        slurm_ref["svc"] = None
+        pool.set_slurm_login(None)
+        if old is not None:
+            with contextlib.suppress(Exception):
+                await old.transport.close()
+            with contextlib.suppress(Exception):
+                old.store.close()
+        cfg_file = paths.slurm_config()
+        slurm_ref["mtime"] = cfg_file.stat().st_mtime if cfg_file.is_file() else 0.0
+        if demo:
+            return None
+        try:
+            svc = open_service()
+        except Exception:  # noqa: BLE001
+            svc = None
+        slurm_ref["svc"] = svc
+        if svc is not None:
+            pool.set_slurm_login(svc.transport)
+            fleet.set_slurm_meta(svc.node_meta_map())
+        else:
+            fleet.set_slurm_meta({})
+        return svc
+
+    def require_slurm() -> SlurmService:
+        svc = slurm_ref["svc"]
+        if svc is None:
+            raise HTTPException(400, "Slurm 集群尚未配置，请先在「集群算力」页面导入或配置登录节点")
+        return svc
+
+    async def slurm_watch():
+        """Poll Slurm queue/cluster and pick up config or SQLite updates made via CLI/MCP."""
+        cfg_file = paths.slurm_config()
+        last_remote = 0.0
+        last_sig: list[tuple] = []
+        while True:
+            if not demo:
+                cur_mtime = cfg_file.stat().st_mtime if cfg_file.is_file() else 0.0
+                if cur_mtime != slurm_ref["mtime"]:
+                    await reload_slurm_service()
+                    last_remote = 0.0
+                    publish_slurm()
+
+                svc = slurm_ref["svc"]
+                if svc is not None:
+                    sig = svc.store.signature()
+                    sig_changed = sig != last_sig
+                    if sig_changed:
+                        last_sig = sig
+                        if svc.sync_inventory(inv.path):
+                            await reload_inventory()
+                        publish_slurm()
+                    due = 3.0 if svc.has_bootstrapping_instances() else svc.settings.poll_seconds
+                    now_mono = time.monotonic()
+                    if last_remote == 0.0 or sig_changed or (now_mono - last_remote) >= due:
+                        last_remote = now_mono
+                        with contextlib.suppress(Exception):
+                            changed = await svc.refresh(inv.path)
+                            if changed:
+                                await reload_inventory()
+                        last_sig = svc.store.signature()
+                        publish_slurm()
+            await asyncio.sleep(2)
 
     async def job_watch():
         """Poll SQLite + remote nodes so jobs started by AI agents (MCP/CLI) appear live in the UI."""
@@ -129,17 +233,25 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
+        await reload_slurm_service()
         await fleet.start()
         tasks.extend([asyncio.create_task(job_watch()), asyncio.create_task(wire_pump()),
-                      asyncio.create_task(inventory_watch())])  # fmt: skip
+                      asyncio.create_task(inventory_watch()), asyncio.create_task(slurm_watch())])  # fmt: skip
         yield
         for t in tasks:
             t.cancel()
         await fleet.stop()
         await pool.close_all()
+        svc = slurm_ref["svc"]
+        if svc is not None:
+            with contextlib.suppress(Exception):
+                await svc.transport.close()
+            with contextlib.suppress(Exception):
+                svc.store.close()
+            slurm_ref["svc"] = None
 
     app = FastAPI(title="NodePulse", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
-    app.state.fleet, app.state.runner, app.state.store = fleet, runner, store
+    app.state.fleet, app.state.runner, app.state.store, app.state.slurm_ref = fleet, runner, store, slurm_ref
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -287,6 +399,156 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
         fleet.watch(inv.get(name))
         return {"ok": True}
 
+    # ── Slurm cluster & persistent GPU instance API
+    @app.get("/api/slurm/overview")
+    async def slurm_overview():
+        return slurm_payload()
+
+    @app.post("/api/slurm/refresh")
+    async def slurm_refresh():
+        svc = require_slurm()
+        changed = await svc.refresh(inv.path, wait=True)
+        if changed:
+            await reload_inventory()
+        publish_slurm()
+        return slurm_payload()
+
+    @app.post("/api/slurm/cluster/refresh")
+    async def slurm_cluster_refresh():
+        svc = require_slurm()
+        await svc.refresh_cluster()
+        publish_slurm()
+        return svc.cluster
+
+    @app.post("/api/slurm/instances")
+    async def slurm_create_instance(spec: CreateInstance, request: Request):
+        if demo:
+            raise HTTPException(400, "demo mode: start `nodepulse serve` without --demo to use Slurm")
+        svc = require_slurm()
+        req_id = request.headers.get("idempotency-key")
+        if not req_id:
+            raise HTTPException(400, "缺少申请编号 Idempotency-Key")
+        try:
+            item = await svc.create(spec, req_id)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        publish_slurm()
+        return item
+
+    @app.get("/api/slurm/instances/{identifier}")
+    async def slurm_get_instance(identifier: str):
+        svc = require_slurm()
+        try:
+            return svc.store.find(identifier)
+        except KeyError as e:
+            raise HTTPException(404, "实例不存在") from e
+
+    @app.get("/api/slurm/instances/{identifier}/connection")
+    async def slurm_instance_connection(identifier: str):
+        svc = require_slurm()
+        try:
+            return svc.connection_info(identifier)
+        except KeyError as e:
+            raise HTTPException(404, "实例不存在") from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.post("/api/slurm/instances/{identifier}/diagnose")
+    async def slurm_instance_diagnose(identifier: str):
+        svc = require_slurm()
+        try:
+            res = await svc.diagnose(identifier, inv.path)
+        except KeyError as e:
+            raise HTTPException(404, "实例不存在") from e
+        except RuntimeError as e:
+            raise HTTPException(502, str(e)) from e
+        if svc.sync_inventory(inv.path):
+            await reload_inventory()
+        publish_slurm()
+        return res
+
+    @app.patch("/api/slurm/instances/{identifier}/note")
+    async def slurm_instance_note(identifier: str, body: NoteBody):
+        svc = require_slurm()
+        try:
+            item = svc.set_note(identifier, body.note)
+        except KeyError as e:
+            raise HTTPException(404, "实例不存在") from e
+        publish_slurm()
+        return item
+
+    @app.delete("/api/slurm/instances/{identifier}")
+    async def slurm_destroy_instance(identifier: str):
+        svc = require_slurm()
+        try:
+            item = await svc.destroy(identifier, inv.path)
+        except KeyError as e:
+            raise HTTPException(404, "实例不存在") from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        except RuntimeError as e:
+            raise HTTPException(502, str(e)) from e
+        publish_slurm()
+        return item
+
+    @app.get("/api/slurm/config")
+    async def slurm_get_config():
+        svc = slurm_ref["svc"]
+        if svc is None:
+            return {"configured": False, "config": None}
+        return {"configured": True, "config": svc.settings.to_public_dict()}
+
+    @app.put("/api/slurm/config")
+    async def slurm_put_config(req: SlurmConfigRequest):
+        if demo:
+            raise HTTPException(400, "demo mode: start `nodepulse serve` without --demo to configure Slurm")
+        data = {
+            "ssh": {
+                "host": req.host,
+                "port": req.port,
+                "username": req.username,
+                "private_key": req.private_key,
+                "passphrase_file": req.passphrase_file or None,
+                "known_hosts": req.known_hosts or "known_hosts",
+                "timeout": req.timeout,
+                "bind_interface": req.bind_interface or None,
+            },
+            "platform": {
+                "slurm_bin": req.slurm_bin,
+                "remote_root": req.remote_root,
+                "partitions": req.partitions,
+                "poll_seconds": req.poll_seconds,
+            },
+        }
+        try:
+            SlurmSettings.save_dict(data)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        svc = await reload_slurm_service()
+        if svc is not None:
+            with contextlib.suppress(Exception):
+                if await svc.refresh(inv.path, force_cluster=True, wait=True):
+                    await reload_inventory()
+        publish_slurm()
+        return slurm_payload()
+
+    @app.post("/api/slurm/import")
+    async def slurm_import(req: SlurmImportRequest):
+        if demo:
+            raise HTTPException(400, "demo mode: start `nodepulse serve` without --demo to import Slurm")
+        src = Path(req.source.strip()) if req.source.strip() else (Path.home() / "Documents" / "ResearchCompute")
+        try:
+            result = import_from_research_compute(src, include_history=req.include_history)
+        except (FileNotFoundError, ValueError) as e:
+            raise HTTPException(400, str(e)) from e
+        svc = await reload_slurm_service()
+        if svc is not None:
+            with contextlib.suppress(Exception):
+                if await svc.refresh(inv.path, force_cluster=True, wait=True):
+                    await reload_inventory()
+        publish_slurm()
+        return {**result, "overview": slurm_payload()}
+
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
         origin = sock.headers.get("origin", "")
@@ -304,6 +566,7 @@ def create_app(inv: Inventory, port: int, interval: float = 1.0, demo: bool = Fa
                     "state": fleet.snapshot(with_history=True),
                     "wire": wire.tail(150),
                     "jobs": [j.to_json() for j in store.list(50)],
+                    "slurm": slurm_payload(),
                 }
             )
             while True:

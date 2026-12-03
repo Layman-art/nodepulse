@@ -52,6 +52,7 @@ class Node:
     max_cpu_threads: int = 0  # 0 = auto safe headroom (~75%, reserving >=2 cores for OS)
     min_free_ram_gb: float = 2.0  # minimum host free RAM required before accepting a new job
     max_gpu_temp: int = 90  # thermal guard (°C); GPUs are NOT util-capped
+    slurm_instance: str = ""  # non-empty when auto-synced from a running Slurm instance
 
     @property
     def is_local(self) -> bool:
@@ -63,6 +64,8 @@ class Node:
             return "localhost (controller)"
         u = f"{self.user}@" if self.user else ""
         p = f":{self.port}" if self.port != 22 else ""
+        if self.slurm_instance:
+            return f"{u}{self.host}{p} (Slurm)"
         j = f" via {self.jump}" if self.jump else ""
         return f"{u}{self.host}{p}{j}"
 

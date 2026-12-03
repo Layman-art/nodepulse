@@ -57,7 +57,7 @@ async def gather_facts(t: Transport, os_name: str) -> dict:
 
 
 class NodeState:
-    def __init__(self, node: Node):
+    def __init__(self, node: Node, slurm_meta: dict | None = None):
         self.node = node
         self.status = "idle"  # idle | connecting | up | down | disabled
         self.error = ""
@@ -67,6 +67,7 @@ class NodeState:
         self.since = time.time()
         self.history: deque[dict] = deque(maxlen=HISTORY)
         self.frames = 0
+        self.slurm_meta: dict | None = slurm_meta
 
     def set_status(self, status: str, error: str = ""):
         if status != self.status:
@@ -75,8 +76,9 @@ class NodeState:
 
     def header(self) -> dict:
         n = self.node
-        return {
+        d = {
             "name": n.name, "kind": n.kind, "address": n.address, "os": n.os, "tags": n.tags,
+            "note": n.note, "slurm_instance": n.slurm_instance,
             "status": self.status, "error": self.error, "since": self.since, "facts": self.facts,
             "rtt_ms": self.rtt_ms, "frames": self.frames,
             "safety": {
@@ -85,6 +87,9 @@ class NodeState:
                 "max_gpu_temp": n.max_gpu_temp,
             },
         }  # fmt: skip
+        if self.slurm_meta is not None:
+            d["slurm"] = self.slurm_meta
+        return d
 
     def to_json(self, with_history: bool = False) -> dict:
         d = self.header()
@@ -103,6 +108,17 @@ class Fleet:
         self.states: dict[str, NodeState] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._subs: set[asyncio.Queue] = set()
+        self._slurm_meta: dict[str, dict] = {}
+
+    def set_slurm_meta(self, meta_by_id: dict[str, dict]) -> None:
+        self._slurm_meta = dict(meta_by_id)
+        for st in list(self.states.values()):
+            if not st.node.slurm_instance:
+                continue
+            new_meta = self._slurm_meta.get(st.node.slurm_instance)
+            if new_meta != st.slurm_meta:
+                st.slurm_meta = new_meta
+                self._publish({"type": "node", "node": st.header()})
 
     # ── pub/sub
     def subscribe(self) -> asyncio.Queue:
@@ -133,7 +149,8 @@ class Fleet:
         old = self._tasks.pop(node.name, None)
         if old:
             old.cancel()
-        st = NodeState(node)
+        meta = self._slurm_meta.get(node.slurm_instance) if node.slurm_instance else None
+        st = NodeState(node, slurm_meta=meta)
         self.states[node.name] = st
         if not node.enabled:
             st.set_status("disabled")

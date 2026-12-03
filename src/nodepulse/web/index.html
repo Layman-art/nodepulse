@@ -18,6 +18,10 @@
       </div>
       <nav class="nav-tabs" role="tablist" aria-label="视图切换">
         <button class="nav-tab is-active" id="tab-overview" role="tab" aria-selected="true" data-view="overview" type="button">设备总览</button>
+        <button class="nav-tab" id="tab-cluster" role="tab" aria-selected="false" data-view="cluster" type="button">
+          <span>集群算力</span>
+          <span class="tab-badge tab-badge-sky" id="slurm-badge" hidden>0</span>
+        </button>
         <button class="nav-tab" id="tab-jobs" role="tab" aria-selected="false" data-view="jobs" type="button">
           <span>运行任务</span>
           <span class="tab-badge" id="running-badge" hidden>0</span>
@@ -53,15 +57,173 @@
 <main class="container">
   <!-- 视图 1：简洁设备总览 -->
   <section class="view" id="view-overview" aria-label="设备总览">
+    <div class="slurm-pending-bar" id="slurm-pending-bar" hidden></div>
     <div class="node-grid" id="rack"></div>
     <div class="empty-hint" id="empty-rack" hidden>
       <div class="empty-hint-body">
         <strong>当前仅接入了本机</strong>
-        <p>添加你的台式机、笔记本、服务器、手机/边缘设备或云端 GPU 后，即可实时查看 GPU / CPU / 内存占用，并交由 AI 助手自动安全调度算力。</p>
+        <p>添加你的台式机、笔记本、服务器、手机/边缘设备或云端 GPU，或在「集群算力」中申请 Slurm 实例，即可在首页实时查看 GPU / CPU / 内存占用，并交由 AI 助手安全调度算力。</p>
         <div class="empty-hint-actions">
           <button class="btn btn-primary" id="empty-add-btn" type="button">+ 添加第一台设备</button>
+          <button class="btn btn-ghost" id="empty-cluster-btn" type="button">前往集群算力 →</button>
           <code class="cli-chip">nodepulse node add desk --host 192.168.1.20 --user you</code>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 视图 2：Slurm 集群算力（集成 ResearchCompute） -->
+  <section class="view" id="view-cluster" aria-label="集群算力" hidden>
+    <div class="cluster-bar">
+      <div class="cluster-bar-left">
+        <span class="cluster-conn" id="slurm-conn-pill">
+          <i class="dot" aria-hidden="true"></i>
+          <span id="slurm-conn-text">尚未配置</span>
+        </span>
+        <span class="cluster-login-meta" id="slurm-login-meta"></span>
+        <span class="cluster-updated" id="slurm-updated"></span>
+      </div>
+      <div class="cluster-bar-right">
+        <button class="btn btn-ghost btn-sm" id="btn-slurm-refresh" type="button" hidden>↻ 刷新</button>
+        <button class="btn btn-ghost btn-sm" id="btn-slurm-config" type="button">⚙ 集群配置</button>
+        <button class="btn btn-primary btn-sm" id="btn-slurm-create" type="button" hidden>＋ 申请实例</button>
+      </div>
+    </div>
+
+    <div class="cluster-banner" id="slurm-error" role="alert" hidden></div>
+
+    <div class="cluster-empty" id="slurm-empty" hidden>
+      <div class="cluster-empty-body">
+        <h2>接入 Slurm 算力集群</h2>
+        <p>直接在 NodePulse 中查看 Slurm 分区与节点 GPU 余量、申请持久占位实例；实例进入运行状态并打通 SSH 后，会自动挂载到首页「设备总览」，实时展示 GPU 利用率、显存、温度与功耗，AI 助手也可直接申请并派发任务。</p>
+        <div class="cluster-empty-actions">
+          <button class="btn btn-primary" id="btn-slurm-quick-import" type="button">一键导入 ResearchCompute 配置</button>
+          <button class="btn btn-ghost" id="btn-slurm-manual-config" type="button">手动配置集群</button>
+        </div>
+        <p class="form-hint">所有密钥、口令与主机指纹仅存放在本机 <code>~/.nodepulse/slurm/</code>，不会上传至仓库。</p>
+      </div>
+    </div>
+
+    <div id="slurm-workspace" hidden>
+      <div class="stat-strip" id="slurm-stats"></div>
+
+      <div class="subtab-bar">
+        <div class="nav-tabs" role="tablist" aria-label="集群子视图">
+          <button class="nav-tab is-active" id="subtab-resources" role="tab" aria-selected="true" data-subview="resources" type="button">集群资源</button>
+          <button class="nav-tab" id="subtab-instances" role="tab" aria-selected="false" data-subview="instances" type="button">
+            <span>我的实例</span>
+            <span class="tab-badge tab-badge-sky" id="slurm-sub-badge" hidden>0</span>
+          </button>
+        </div>
+        <span class="cluster-foot-hint">退出客户端保留远端实例 · 释放资源请显式销毁 · 运行中实例自动同步至「设备总览」</span>
+      </div>
+
+      <!-- 子视图 A：集群资源 -->
+      <div id="slurm-sub-resources" class="cluster-stack">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>分区资源</h2>
+              <p class="panel-desc">剩余量已排除故障及维护节点；点击分区行可筛选下方节点明细</p>
+            </div>
+            <span class="panel-sub" id="slurm-cluster-time"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" aria-label="分区资源">
+              <thead>
+                <tr>
+                  <th>分区</th>
+                  <th>GPU 型号</th>
+                  <th>正常 / 总节点</th>
+                  <th>空闲节点</th>
+                  <th>GPU 剩余 / 总数</th>
+                  <th>CPU 剩余 / 总数</th>
+                  <th>状态</th>
+                  <th>账号范围</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="slurm-partition-rows"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head cluster-nodes-head">
+            <div class="cluster-nodes-title">
+              <h2>节点明细</h2>
+              <span class="panel-sub" id="slurm-node-count"></span>
+            </div>
+            <div class="cluster-filters">
+              <select class="ctrl-input" id="slurm-part-filter" aria-label="筛选分区">
+                <option value="">全部分区</option>
+              </select>
+              <select class="ctrl-input" id="slurm-state-filter" aria-label="筛选节点状态">
+                <option value="">全部状态</option>
+                <option value="healthy">正常节点</option>
+                <option value="idle">完全空闲</option>
+                <option value="gpu">GPU 有剩余</option>
+                <option value="unavailable">故障 / 维护</option>
+              </select>
+              <input class="ctrl-input" id="slurm-node-search" type="search" placeholder="搜索节点 / GPU 型号" aria-label="搜索节点或 GPU 型号">
+              <button class="btn btn-ghost btn-sm" id="slurm-sort-gpu" type="button">GPU 剩余 ↓</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" aria-label="节点明细">
+              <thead>
+                <tr>
+                  <th>节点</th>
+                  <th>分区</th>
+                  <th>状态</th>
+                  <th>GPU 型号</th>
+                  <th>GPU 已分配 / 总数</th>
+                  <th>剩余 GPU</th>
+                  <th>CPU 已分配 / 总数</th>
+                  <th>剩余 CPU</th>
+                  <th>内存空闲 / 总量</th>
+                  <th>CPU 负载</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="slurm-node-rows"></tbody>
+            </table>
+          </div>
+          <p class="table-note">GPU / CPU 分配量来自 Slurm；内存空闲与 CPU 负载为节点上报值。剩余资源不等于保证立即分配。</p>
+        </div>
+      </div>
+
+      <!-- 子视图 B：我的实例 -->
+      <div id="slurm-sub-instances" class="instances-layout" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>实例列表</h2>
+              <p class="panel-desc">持久 Slurm 占位实例；运行就绪后自动出现在首页「设备总览」</p>
+            </div>
+            <select class="ctrl-input" id="slurm-inst-filter" aria-label="筛选实例">
+              <option value="active">活动实例</option>
+              <option value="all">全部记录</option>
+              <option value="history">历史实例</option>
+            </select>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table instances-table" aria-label="实例列表">
+              <thead>
+                <tr>
+                  <th>实例 / 作业</th>
+                  <th>状态</th>
+                  <th>节点 / 设备</th>
+                  <th>资源配置</th>
+                  <th>剩余时间</th>
+                </tr>
+              </thead>
+              <tbody id="slurm-inst-rows"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel instance-detail-panel" id="slurm-inst-detail"></div>
       </div>
     </div>
   </section>
@@ -125,6 +287,9 @@
 
     <div class="drawer-actions" id="d-actions">
       <button class="btn btn-ghost btn-sm" id="d-reconnect" type="button">重新连接</button>
+      <button class="btn btn-ghost btn-sm" id="d-slurm-ssh" type="button" hidden>复制 SSH 命令</button>
+      <button class="btn btn-ghost btn-sm" id="d-slurm-open" type="button" hidden>集群详情</button>
+      <button class="btn btn-danger btn-sm" id="d-slurm-destroy" type="button" hidden>销毁 Slurm 实例</button>
       <button class="btn btn-danger-ghost btn-sm" id="d-remove" type="button" hidden>移除设备</button>
     </div>
 
@@ -241,6 +406,141 @@
     </form>
   </div>
 </div>
+
+<!-- 弹窗：申请 Slurm 实例 -->
+<div class="overlay overlay-center" id="slurm-create-overlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="sc-title">
+    <div class="drawer-head">
+      <div>
+        <h2 id="sc-title">申请 Slurm 实例</h2>
+        <p class="drawer-sub">分配完成后自动同步至「设备总览」实时监控 GPU，并支持 SSH 直连与 AI 派发任务</p>
+      </div>
+      <button class="btn btn-icon" id="sc-close" type="button" aria-label="关闭申请弹窗">✕</button>
+    </div>
+    <form class="add-form" id="sc-form" autocomplete="off">
+      <label class="field field-full">
+        <span>实例名称</span>
+        <input id="sc-name" placeholder="例如：A800 · 32核 256G · 不限时" required maxlength="80">
+      </label>
+      <label class="field">
+        <span>分区</span>
+        <input id="sc-partition" list="sc-partitions" required pattern="[A-Za-z0-9_.\-]+" placeholder="例如：a01" spellcheck="false">
+        <datalist id="sc-partitions"></datalist>
+      </label>
+      <label class="field">
+        <span>指定节点（可选）</span>
+        <input id="sc-node" pattern="[A-Za-z0-9_.\-]*" placeholder="留空由 Slurm 自动分配" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>GPU 数量</span>
+        <input id="sc-gpus" type="number" min="0" value="1" required>
+      </label>
+      <label class="field">
+        <span>CPU 核数</span>
+        <input id="sc-cpus" type="number" min="1" value="8" required>
+      </label>
+      <label class="field">
+        <span>内存</span>
+        <input id="sc-memory" value="32G" required pattern="[1-9][0-9]*[KMGTP]?" placeholder="如 32G / 256G" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>申请时限（00:00:00 表示不限时）</span>
+        <input id="sc-walltime" value="04:00:00" required pattern="(?:[0-9]+-)?[0-9]+:[0-5][0-9]:[0-5][0-9]" spellcheck="false">
+      </label>
+      <div class="quick-pills field-full">
+        <span class="quick-pills-k">快捷预设：</span>
+        <button class="chip-btn" type="button" data-wt="04:00:00">4 小时</button>
+        <button class="chip-btn" type="button" data-wt="1-00:00:00">1 天</button>
+        <button class="chip-btn" type="button" data-wt="00:00:00">不限时 (00:00:00)</button>
+      </div>
+      <p class="form-hint field-full" id="sc-context" hidden></p>
+      <div class="add-result field-full" id="sc-result" aria-live="polite" hidden></div>
+      <div class="modal-foot field-full">
+        <button class="btn btn-ghost" id="sc-cancel" type="button">取消</button>
+        <button class="btn btn-primary" id="sc-submit" type="submit">提交申请</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 弹窗：集群配置与导入 -->
+<div class="overlay overlay-center" id="slurm-config-overlay" hidden>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="sconf-title">
+    <div class="drawer-head">
+      <div>
+        <h2 id="sconf-title">Slurm 集群配置</h2>
+        <p class="drawer-sub">一键导入现有 ResearchCompute 配置，或手动编辑 ~/.nodepulse/slurm/platform.toml</p>
+      </div>
+      <button class="btn btn-icon" id="sconf-close" type="button" aria-label="关闭配置弹窗">✕</button>
+    </div>
+    <div class="config-import-box">
+      <div class="config-import-row">
+        <label class="field" style="flex:1">
+          <span>从 ResearchCompute 目录导入（复制配置、密钥、known_hosts 及历史记录）</span>
+          <input id="sconf-import-path" placeholder="/Users/apple/Documents/ResearchCompute" spellcheck="false">
+        </label>
+        <button class="btn btn-primary" id="sconf-import-go" type="button">导入</button>
+      </div>
+      <label class="check-row">
+        <input id="sconf-import-hist" type="checkbox" checked>
+        <span>同时导入历史实例记录</span>
+      </label>
+    </div>
+    <form class="add-form" id="sconf-form" autocomplete="off">
+      <label class="field">
+        <span>登录节点地址</span>
+        <input id="sf-host" required placeholder="例如：login.cluster.edu" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>SSH 端口</span>
+        <input id="sf-port" type="number" min="1" max="65535" value="22" required>
+      </label>
+      <label class="field">
+        <span>用户名</span>
+        <input id="sf-user" required spellcheck="false">
+      </label>
+      <label class="field">
+        <span>物理网卡绑定（可选，绕过代理 TUN）</span>
+        <input id="sf-iface" placeholder="例如：en0（留空不绑定）" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>私钥路径（相对 ~/.nodepulse/slurm/ 或绝对路径）</span>
+        <input id="sf-key" required value="secrets/identity" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>私钥口令文件（可选）</span>
+        <input id="sf-pass" placeholder="例如：secrets/passphrase.txt" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>known_hosts 路径</span>
+        <input id="sf-kh" value="known_hosts" required spellcheck="false">
+      </label>
+      <label class="field">
+        <span>轮询间隔（秒）</span>
+        <input id="sf-poll" type="number" min="5" value="20" required>
+      </label>
+      <label class="field">
+        <span>Slurm bin 目录</span>
+        <input id="sf-sbin" required placeholder="/rmprog/slurm/v24.05.1/bin" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>远端工作根目录</span>
+        <input id="sf-root" required placeholder="/WORK/PUBLIC/user/research-compute" spellcheck="false">
+      </label>
+      <label class="field field-full">
+        <span>默认分区列表（逗号分隔）</span>
+        <input id="sf-parts" placeholder="a01, a02, h01" spellcheck="false">
+      </label>
+      <div class="add-result field-full" id="sconf-result" aria-live="polite" hidden></div>
+      <div class="modal-foot field-full">
+        <button class="btn btn-ghost" id="sconf-cancel" type="button">关闭</button>
+        <button class="btn btn-primary" id="sconf-save" type="submit">保存并连接</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
 
 <!-- 卡片模板 -->
 <template id="tpl-node">

@@ -463,6 +463,237 @@ async def cmd_probe_show(a, inv):
     print(probes.probe_script(a.os, a.interval))
 
 
+# ───────────────────────────────────────────────────────────── slurm commands
+def _require_slurm_service():
+    from nodepulse.slurm import open_service
+
+    svc = open_service()
+    if svc is None:
+        raise SystemExit(
+            "Slurm 集群尚未配置。运行 `nodepulse slurm import /Users/apple/Documents/ResearchCompute` 导入配置。"
+        )
+    return svc
+
+
+async def cmd_slurm_import(a, inv):
+    from pathlib import Path
+
+    from nodepulse.slurm import import_from_research_compute
+
+    src = Path(a.source).expanduser() if a.source else (Path.home() / "Documents" / "ResearchCompute")
+    res = import_from_research_compute(src, include_history=not a.no_history)
+    if a.json:
+        emit_json(res)
+        return
+    cfg = res["config"]
+    print(f"{ok('●')} imported Slurm config → {res['dest']}")
+    print(f"    login      {cfg['username']}@{cfg['host']}:{cfg['port']}" + (f" via {cfg['bind_interface']}" if cfg.get("bind_interface") else ""))
+    print(f"    partitions {', '.join(cfg.get('partitions') or []) or '-'}")
+    print(f"    history    {res['instances_imported']} instances imported")
+
+
+async def cmd_slurm_status(a, inv):
+    from nodepulse.slurm import is_active_instance, open_service, unconfigured_overview
+
+    svc = open_service()
+    if svc is None:
+        if a.json:
+            emit_json(unconfigured_overview())
+        else:
+            print(f"{warn('!')} Slurm 尚未配置。运行 `nodepulse slurm import` 导入 ResearchCompute 配置。")
+        return
+    try:
+        await svc.refresh(wait=True)
+        items = svc.store.all()
+        active = [i for i in items if is_active_instance(i)]
+        out = {
+            "configured": True,
+            "config": svc.settings.to_public_dict(),
+            "platform": svc.platform,
+            "active_count": len(active),
+            "total_count": len(items),
+            "mounted_nodes": [i["nodepulse_node"] for i in active if i.get("nodepulse_node")],
+        }
+        if a.json:
+            emit_json(out)
+            return
+        conn_st = svc.platform.get("connection")
+        dot = ok("●") if conn_st == "connected" else bad("●")
+        cfg = out["config"]
+        print(f"{dot} slurm login  {cfg['username']}@{cfg['host']}:{cfg['port']}  ({conn_st})")
+        if svc.platform.get("error"):
+            print(f"    error      {bad(svc.platform['error'])}")
+        print(f"    instances  {len(active)} active / {len(items)} total")
+        if out["mounted_nodes"]:
+            print(f"    mounted    {', '.join(acc(n) for n in out['mounted_nodes'])}")
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+async def cmd_slurm_cluster(a, inv):
+    svc = _require_slurm_service()
+    try:
+        data = await svc.refresh_cluster()
+        if a.json:
+            emit_json(data)
+            return
+        if data.get("error"):
+            print(f"{bad('✖')} {data['error']}", file=sys.stderr)
+            return 2
+        prows = [
+            [
+                acc(p["name"]),
+                ", ".join(p.get("gpu_models") or ["—"]),
+                f"{p['healthy_nodes']}/{p['nodes']}",
+                str(p["idle_nodes"]),
+                f"{int(p['gpu_remaining'])}/{int(p['gpu_total'])}",
+                f"{int(p['cpu_remaining'])}/{int(p['cpu_total'])}",
+                p.get("state") or "-",
+            ]
+            for p in data.get("partitions") or []
+        ]
+        if prows:
+            table(prows, ["PARTITION", "GPU MODEL", "HEALTHY", "IDLE", "GPU FREE", "CPU FREE", "STATE"])
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+async def cmd_slurm_ls(a, inv):
+    from nodepulse.slurm import is_active_instance
+
+    svc = _require_slurm_service()
+    try:
+        if not a.no_refresh:
+            await svc.refresh(wait=True)
+        items = svc.store.all()
+        if not a.all:
+            items = [i for i in items if is_active_instance(i)]
+        if a.json:
+            emit_json(items)
+            return
+        if not items:
+            print(dim("没有 Slurm 实例（使用 --all 查看历史记录）"))
+            return
+        rows = []
+        for i in items:
+            req = i.get("request") or {}
+            sch = i.get("scheduler") or {}
+            acc_st = (i.get("access") or {}).get("state") or "-"
+            st = sch.get("state") or i.get("submission") or "-"
+            st_c = ok(st) if st == "RUNNING" else warn(st) if st == "PENDING" else dim(st)
+            rows.append(
+                [
+                    acc(i["id"][:8]),
+                    i.get("job_id") or "-",
+                    i.get("name", ""),
+                    st_c,
+                    sch.get("node") or "-",
+                    f"{req.get('cpus', 0)}C/{req.get('gpus', 0)}G/{req.get('memory', '')}",
+                    sch.get("time_left") or "-",
+                    acc_st,
+                    i.get("nodepulse_node") or "-",
+                ]
+            )
+        table(rows, ["ID", "JOB", "NAME", "STATE", "NODE", "SPEC", "LEFT", "SSH", "DEVICE"])
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+async def cmd_slurm_create(a, inv):
+    import uuid
+
+    from nodepulse.slurm import CreateInstance
+
+    svc = _require_slurm_service()
+    try:
+        req_id = a.request_id or str(uuid.uuid4())
+        spec = CreateInstance(
+            name=a.name,
+            partition=a.partition,
+            cpus=a.cpus,
+            memory=a.memory,
+            gpus=a.gpus,
+            walltime=a.walltime,
+            node=a.node or None,
+        )
+        if not a.json:
+            print(f"{dim('request_id')} {req_id}", flush=True)
+        item = await svc.create(spec, req_id)
+        if a.wait > 0 and item.get("job_id"):
+            item = await svc.wait_until_ready(item["id"], timeout=float(a.wait))
+        else:
+            await svc.refresh(wait=True)
+            item = svc.store.get(item["id"])
+        if a.json:
+            emit_json(item)
+            return
+        st = (item.get("scheduler") or {}).get("state") or item.get("submission")
+        print(f"{ok('●')} instance {acc(item['id'][:8])}  job {item.get('job_id') or '-'}  state {st}")
+        if item.get("nodepulse_node"):
+            print(f"    device   {acc(item['nodepulse_node'])}  (已同步至 NodePulse 设备总览)")
+        if item.get("error"):
+            print(f"    error    {bad(item['error'])}")
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+async def cmd_slurm_connection(a, inv):
+    svc = _require_slurm_service()
+    try:
+        info = svc.connection_info(a.id)
+        if a.json:
+            emit_json(info)
+            return
+        print(f"{ok('●')} {info['command']}")
+        print(f"    host        {info['host']}:{info['port']}")
+        print(f"    fingerprint {info['fingerprint']}")
+        if info.get("nodepulse_node"):
+            print(f"    device      {acc(info['nodepulse_node'])}")
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+async def cmd_slurm_diagnose(a, inv):
+    svc = _require_slurm_service()
+    try:
+        res = await svc.diagnose(a.id)
+        emit_json(res)
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+async def cmd_slurm_destroy(a, inv):
+    svc = _require_slurm_service()
+    try:
+        item = await svc.destroy(a.id)
+        if a.json:
+            emit_json(item)
+            return
+        print(f"{warn('■')} destroy requested for {acc(item['id'][:8])} (job {item.get('job_id')})")
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+async def cmd_slurm_note(a, inv):
+    svc = _require_slurm_service()
+    try:
+        item = svc.set_note(a.id, a.text)
+        if a.json:
+            emit_json(item)
+            return
+        print(f"{ok('●')} updated note for {acc(item['id'][:8])}")
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
 def cmd_serve(a, inv: Inventory):
     import tempfile
 
@@ -594,6 +825,48 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--interval", type=float, default=1.0)
     ps.set_defaults(fn=cmd_probe_show)
 
+    sl = sub.add_parser("slurm", help="manage Slurm cluster & persistent GPU instances").add_subparsers(
+        dest="sub", required=True
+    )
+    s_imp = jflag(sl.add_parser("import", help="import config, keys & history from ResearchCompute"))
+    s_imp.add_argument("source", nargs="?", help="ResearchCompute directory (default: ~/Documents/ResearchCompute)")
+    s_imp.add_argument("--no-history", action="store_true", help="skip importing historical instance records")
+    s_imp.set_defaults(fn=cmd_slurm_import)
+    jflag(sl.add_parser("status", help="check Slurm login connection and active instances")).set_defaults(
+        fn=cmd_slurm_status
+    )
+    jflag(sl.add_parser("cluster", help="inspect Slurm partitions and free GPUs/CPUs")).set_defaults(
+        fn=cmd_slurm_cluster
+    )
+    s_ls = jflag(sl.add_parser("ls", help="list Slurm instances and sync running ones to Overview"))
+    s_ls.add_argument("--all", action="store_true", help="include finished/cancelled historical instances")
+    s_ls.add_argument("--no-refresh", action="store_true", help="read local DB without querying squeue")
+    s_ls.set_defaults(fn=cmd_slurm_ls)
+    s_cr = jflag(sl.add_parser("create", help="request a persistent Slurm GPU/CPU instance"))
+    s_cr.add_argument("--name", required=True)
+    s_cr.add_argument("--partition", required=True)
+    s_cr.add_argument("--cpus", type=int, default=4)
+    s_cr.add_argument("--memory", default="8G")
+    s_cr.add_argument("--gpus", type=int, default=1)
+    s_cr.add_argument("--walltime", default="04:00:00", help="HH:MM:SS or D-HH:MM:SS (00:00:00 = unlimited)")
+    s_cr.add_argument("--node", help="optional target compute node")
+    s_cr.add_argument("--request-id", help="reuse UUID when reconciling/retrying an uncertain submission")
+    s_cr.add_argument("--wait", type=int, default=30, help="seconds to wait for RUNNING + SSH ready (0 = return immediately)")
+    s_cr.set_defaults(fn=cmd_slurm_create)
+    s_cn = jflag(sl.add_parser("connection", help="print SSH connection command for a running instance"))
+    s_cn.add_argument("id", help="instance ID (or prefix), job ID, or mounted device name")
+    s_cn.set_defaults(fn=cmd_slurm_connection)
+    s_dg = jflag(sl.add_parser("diagnose", help="refresh scheduler & SSH access status for an instance"))
+    s_dg.add_argument("id")
+    s_dg.set_defaults(fn=cmd_slurm_diagnose)
+    s_rm = jflag(sl.add_parser("destroy", help="explicitly cancel (scancel) a Slurm instance"))
+    s_rm.add_argument("id")
+    s_rm.set_defaults(fn=cmd_slurm_destroy)
+    s_nt = jflag(sl.add_parser("note", help="update an instance's note"))
+    s_nt.add_argument("id")
+    s_nt.add_argument("text")
+    s_nt.set_defaults(fn=cmd_slurm_note)
+
     sv = sub.add_parser("serve", help="start the NodePulse dashboard on 127.0.0.1")
     sv.add_argument("--port", type=int, default=7310)
     sv.add_argument("--interval", type=float, default=1.0, help="sampling period in seconds")
@@ -623,7 +896,7 @@ def main(argv: list[str] | None = None) -> int:
             rc = fn(args, inv)
     except KeyboardInterrupt:
         return 130
-    except (KeyError, ValueError, AuthError, TransportError) as e:
+    except (KeyError, ValueError, FileNotFoundError, RuntimeError, AuthError, TransportError) as e:
         msg = e.args[0] if isinstance(e, KeyError) and e.args else str(e)
         if getattr(args, "json", False):
             emit_json({"error": msg})

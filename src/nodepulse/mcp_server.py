@@ -16,6 +16,7 @@ import contextlib
 from nodepulse.bootstrap import connect_and_describe, ensure_key
 from nodepulse.inventory import Inventory, Node
 from nodepulse.jobs import JobRunner, JobStore
+from nodepulse.slurm import CreateInstance, is_active_instance, open_service, unconfigured_overview
 from nodepulse.transport import AuthError, Pool, TransportError
 
 try:  # mcp >= 2
@@ -23,18 +24,23 @@ try:  # mcp >= 2
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server  # type: ignore[no-redef]
 
-INSTRUCTIONS = """NodePulse controls a personal compute fleet over SSH from the user's Mac.
+INSTRUCTIONS = """NodePulse controls a personal compute fleet over SSH (and integrated Slurm HPC clusters) from the user's Mac.
 Workflow:
 1. Call fleet_status first to inspect live GPU, VRAM, CPU, and free host RAM on every device.
-2. Call run_job to start a detached job:
+2. Slurm cluster instances (integrated ResearchCompute capability):
+   - Call slurm_cluster to inspect available partitions, GPU models, and free GPUs/CPUs on the Slurm cluster.
+   - Call slurm_create_instance to request a persistent Slurm GPU/CPU placeholder instance (use walltime='00:00:00' for unlimited if the partition allows it). It persists intent first for idempotency; never blindly resubmit with a new request_id after a timeout — call slurm_instances to reconcile first.
+   - Once RUNNING and SSH is ready, NodePulse automatically mounts the instance into the device inventory (`nodepulse_node`), so its live GPU metrics appear on the NodePulse home page AND you can immediately run jobs on it via `run_job(node=nodepulse_node, ...)` or fetch its SSH command via `slurm_connection`.
+   - Call slurm_destroy_instance only when the user explicitly wants to release the Slurm allocation.
+3. Call run_job to start a detached job:
    - GPU tasks: node='auto', gpus='auto' (picks the least-loaded healthy NVIDIA GPU; GPUs may run up to 100%).
    - CPU-only tasks: node='auto', gpus='none' (picks the healthiest device with low CPU load and free RAM).
    - sync uploads a local Mac folder incrementally before running inside it.
-3. Host crash-prevention is ON by default (safe=True): jobs run with low CPU scheduling priority
+4. Host crash-prevention is ON by default (safe=True): jobs run with low CPU scheduling priority
    (nice/BelowNormal), Linux oom_score_adj=500, safe CPU thread headroom, and a pre-flight free-RAM
    check so remote desktops/laptops never freeze or crash, while GPUs still reach 100%.
-4. Use job_status / job_log to follow progress, kill_job to stop a runaway job, and pull_results to copy outputs back.
-5. Never ask the user for passwords in chat: if add_node reports the key is not authorized, show
+5. Use job_status / job_log to follow progress, kill_job to stop a runaway job, and pull_results to copy outputs back.
+6. Never ask the user for passwords in chat: if add_node reports the key is not authorized, show
    the returned public key and tell the user to either paste it into the provider's SSH-key
    settings or run `nodepulse node bootstrap <name>` in their own terminal."""
 
@@ -205,6 +211,130 @@ async def pull_results(job_id: str, path: str = "", dest: str = "") -> dict:
     async with _ctx() as (_, _p, runner):
         out, files, nbytes = await runner.pull(runner.store.get(job_id), path, dest or None)
         return {"dest": str(out), "files": files, "bytes": nbytes}
+
+
+@contextlib.asynccontextmanager
+async def _slurm_ctx():
+    svc = open_service()
+    if svc is None:
+        raise RuntimeError(
+            "Slurm 集群尚未配置。请在终端运行 `nodepulse slurm import /path/to/ResearchCompute` 或在 NodePulse「集群算力」页面配置。"
+        )
+    try:
+        yield svc
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+@mcp.tool()
+async def slurm_status() -> dict:
+    """Inspect Slurm cluster configuration, login-node connectivity, and active instances summary."""
+    svc = open_service()
+    if svc is None:
+        return unconfigured_overview()
+    try:
+        await svc.refresh(wait=True)
+        items = svc.store.all()
+        active = [i for i in items if is_active_instance(i)]
+        return {
+            "configured": True,
+            "config": svc.settings.to_public_dict(),
+            "platform": svc.platform,
+            "active_count": len(active),
+            "total_count": len(items),
+            "mounted_nodes": [i["nodepulse_node"] for i in active if i.get("nodepulse_node")],
+        }
+    finally:
+        await svc.transport.close()
+        svc.store.close()
+
+
+@mcp.tool()
+async def slurm_cluster() -> dict:
+    """Query live Slurm partitions and compute nodes (GPU models, free/total GPUs, CPUs, RAM, node states)."""
+    async with _slurm_ctx() as svc:
+        return await svc.refresh_cluster()
+
+
+@mcp.tool()
+async def slurm_instances(active_only: bool = True, refresh: bool = True) -> list[dict]:
+    """List Slurm placeholder instances (and sync any RUNNING instances into NodePulse's Overview inventory)."""
+    async with _slurm_ctx() as svc:
+        if refresh:
+            await svc.refresh(wait=True)
+        items = svc.store.all()
+        return [i for i in items if is_active_instance(i)] if active_only else items
+
+
+@mcp.tool()
+async def slurm_create_instance(
+    name: str,
+    partition: str,
+    cpus: int = 4,
+    memory: str = "8G",
+    gpus: int = 1,
+    walltime: str = "04:00:00",
+    node: str = "",
+    request_id: str = "",
+    wait_seconds: int = 30,
+) -> dict:
+    """Request a persistent Slurm GPU/CPU instance (walltime='00:00:00' for unlimited if allowed).
+
+    Persists intent before sbatch for idempotency. If wait_seconds > 0, waits up to that many seconds for
+    the allocation to enter RUNNING, start its private sshd, and auto-mount into NodePulse's device overview
+    (returning `nodepulse_node` ready for `run_job` and `fleet_status`)."""
+    spec = CreateInstance(
+        name=name,
+        partition=partition,
+        cpus=cpus,
+        memory=memory,
+        gpus=gpus,
+        walltime=walltime,
+        node=node or None,
+    )
+    async with _slurm_ctx() as svc:
+        item = await svc.create(spec, request_id or None)
+        if wait_seconds > 0 and item.get("job_id"):
+            item = await svc.wait_until_ready(item["id"], timeout=float(wait_seconds))
+        else:
+            with contextlib.suppress(Exception):
+                await svc.refresh(wait=True)
+                item = svc.store.get(item["id"])
+        return item
+
+
+@mcp.tool()
+async def slurm_connection(instance_id: str) -> dict:
+    """Get standalone SSH command (`ssh -F ...`), compute host/port/fingerprint, and linked `nodepulse_node`."""
+    async with _slurm_ctx() as svc:
+        return svc.connection_info(instance_id)
+
+
+@mcp.tool()
+async def slurm_diagnose(instance_id: str) -> dict:
+    """Force refresh scheduler state, endpoint metadata, and SSH connectivity for a Slurm instance."""
+    async with _slurm_ctx() as svc:
+        return await svc.diagnose(instance_id)
+
+
+@mcp.tool()
+async def slurm_destroy_instance(instance_id: str) -> dict:
+    """Explicitly cancel (`scancel`) a Slurm instance after verifying exact job identity."""
+    async with _slurm_ctx() as svc:
+        item = await svc.destroy(instance_id)
+        with contextlib.suppress(Exception):
+            await asyncio.sleep(1.0)
+            await svc.refresh(wait=True)
+            item = svc.store.get(item["id"])
+        return item
+
+
+@mcp.tool()
+async def slurm_set_note(instance_id: str, note: str) -> dict:
+    """Update the free-form note attached to a Slurm instance."""
+    async with _slurm_ctx() as svc:
+        return svc.set_note(instance_id, note)
 
 
 def main():

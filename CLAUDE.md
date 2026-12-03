@@ -26,11 +26,20 @@ The goal: **the user tells an AI agent what task to run, and the agent dispatche
   - Pre-flight free-RAM guard (`min_free_ram_gb`, default 2 GB) and GPU thermal guard (`max_gpu_temp`, default 90°C) prevent stacking jobs onto a nearly-OOM or overheating machine.
 - Follow & collect: `nodepulse jobs --json`, `nodepulse logs <id>`, `nodepulse pull <id> [path] --to <dir>`, `nodepulse kill <id>`.
 
+## Slurm clusters & persistent GPU instances (integrated ResearchCompute)
+
+- Import existing ResearchCompute config/keys/history once: `nodepulse slurm import ~/Documents/ResearchCompute` (stored under `~/.nodepulse/slurm/`, never in the repo).
+- Inspect cluster availability: `nodepulse slurm cluster --json` (or MCP `slurm_cluster`).
+- Request a persistent GPU/CPU instance: `nodepulse slurm create --name "..." --partition a01 --gpus 1 --cpus 32 --memory 256G --walltime 00:00:00 --json` (or MCP `slurm_create_instance`). Use `walltime="00:00:00"` for unlimited where allowed. Intent is saved before `sbatch` for idempotency; never blindly resubmit after a timeout — check `slurm_instances` first.
+- Once `RUNNING` and SSH is ready, NodePulse automatically mounts the instance into `nodes.toml` (`nodepulse_node`), so its live GPU metrics appear on the home Overview page AND you can run jobs directly with `run_job(node=nodepulse_node, ...)` or get a standalone SSH command via `slurm_connection`.
+- Explicitly release resources only when asked: `nodepulse slurm destroy <id>` (or MCP `slurm_destroy_instance`). Closing NodePulse never cancels Slurm allocations.
+
 ## Code map
 
 `src/nodepulse/`: transport (SSH, wire log), probes (per-OS scripts + parsers), fleet (samplers),
 jobs (detached crash-safe jobs, GPU & CPU placement, SFTP sync/pull), sweep, bootstrap (keys),
-server + web (overview dashboard), mcp_server.
+slurm (cluster parser, bound-interface login transport, instance lifecycle & inventory bridge),
+server + web (overview, cluster & job dashboards), mcp_server.
 
 ## Rules for changing the code
 

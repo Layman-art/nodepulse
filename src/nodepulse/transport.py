@@ -238,10 +238,59 @@ class SSHTransport:
         self._conn: asyncssh.SSHClientConnection | None = None
         self._lock = asyncio.Lock()
 
+    async def _connect_slurm_instance(self) -> asyncssh.SSHClientConnection:
+        from nodepulse.slurm.store import SlurmStore
+
+        login_t = self.pool.slurm_login()
+        s = login_t.settings
+        store = SlurmStore()
+        try:
+            item = store.get(self.node.slurm_instance)
+        except KeyError as e:
+            raise TransportError(f"{self.node.name}: Slurm 实例记录不存在") from e
+        finally:
+            store.close()
+        ep = (item.get("access") or {}).get("endpoint") or {}
+        pub = ep.get("public_key")
+        if not pub:
+            raise TransportError(f"{self.node.name}: 尚未取得 Slurm 实例主机公钥")
+        trust = asyncssh.import_known_hosts(f"[{self.node.host}]:{self.node.port} {pub}\n")
+        t0 = time.perf_counter()
+        try:
+            tunnel = await login_t.connect()
+            self._conn = await asyncssh.connect(
+                self.node.host,
+                self.node.port,
+                username=s.username,
+                client_keys=[str(s.private_key)],
+                passphrase=s.passphrase(),
+                known_hosts=trust,
+                tunnel=tunnel,
+                config=None,
+                agent_path=None,
+                keepalive_interval=15,
+                keepalive_count_max=3,
+                connect_timeout=s.timeout,
+                login_timeout=s.timeout,
+            )
+        except (OSError, asyncssh.Error, RuntimeError) as e:
+            await login_t.reset_if_closed()
+            wire.log(self.node.name, "error", f"connect {self.node.address}: {e}")
+            raise TransportError(f"{self.node.name}: cannot connect to {self.node.address}: {e}") from e
+        wire.log(
+            self.node.name,
+            "auth",
+            f"connected {self.node.address} [slurm]",
+            (time.perf_counter() - t0) * 1000,
+        )
+        return self._conn
+
     async def connection(self) -> asyncssh.SSHClientConnection:
         async with self._lock:
             if self._conn is not None and not self._conn.is_closed():
                 return self._conn
+            if self.node.slurm_instance:
+                return await self._connect_slurm_instance()
             tunnel = None
             if self.node.jump:
                 jump_t = self.pool.transport(self.node.jump)
@@ -344,9 +393,27 @@ Transport = LocalTransport | SSHTransport
 class Pool:
     """One transport (and so one SSH connection) per node, shared by sampler, jobs and CLI."""
 
-    def __init__(self, inventory: Inventory):
+    def __init__(self, inventory: Inventory, slurm_login=None):
         self.inv = inventory
         self._t: dict[str, Transport] = {}
+        self._slurm_login = slurm_login
+        self._owns_slurm_login = False
+
+    def set_slurm_login(self, slurm_login) -> None:
+        self._slurm_login = slurm_login
+        self._owns_slurm_login = False
+
+    def slurm_login(self):
+        if self._slurm_login is None:
+            from nodepulse.slurm.config import SlurmSettings
+            from nodepulse.slurm.transport import SlurmLoginTransport
+
+            settings = SlurmSettings.load()
+            if settings is None:
+                raise TransportError("Slurm 集群尚未配置，无法连接 Slurm 实例")
+            self._slurm_login = SlurmLoginTransport(settings)
+            self._owns_slurm_login = True
+        return self._slurm_login
 
     def transport(self, name: str, password: str | None = None) -> Transport:
         node = self.inv.get(name)
@@ -368,10 +435,14 @@ class Pool:
 
     async def close_all(self):
         # close dependents first so jump hosts outlive the tunnels running through them
-        order = sorted(self._t.values(), key=lambda t: 0 if t.node.jump else 1)
+        order = sorted(self._t.values(), key=lambda t: 0 if (t.node.jump or t.node.slurm_instance) else 1)
         for t in order:
             await t.close()
         self._t.clear()
+        if self._owns_slurm_login and self._slurm_login is not None:
+            await self._slurm_login.close()
+            self._slurm_login = None
+            self._owns_slurm_login = False
 
 
 # ───────────────────────────────────────────────────────────── built-in providers

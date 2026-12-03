@@ -249,7 +249,112 @@ const S = {
   logOffset: 0,
   logTimer: null,
   ws: null,
+  slurm: {
+    configured: false,
+    config: null,
+    platform: { connection: "unconfigured", updated_at: null, error: null },
+    instances: [],
+    cluster: { nodes: [], partitions: [], updated_at: null, error: null },
+  },
+  slurmSubView: "resources",
+  slurmSortDesc: true,
+  slurmSelInst: null,
+  slurmEditingNote: false,
+  slurmConnCache: new Map(),
+  slurmRequestId: null,
 };
+
+const SLURM_TERMINAL = new Set([
+  "COMPLETED",
+  "CANCELLED",
+  "FAILED",
+  "TIMEOUT",
+  "NODE_FAIL",
+  "OUT_OF_MEMORY",
+  "PREEMPTED",
+  "BOOT_FAIL",
+]);
+
+const SLURM_STATE_ZH = {
+  PENDING: "排队中",
+  CONFIGURING: "准备中",
+  RUNNING: "运行中",
+  COMPLETING: "收尾中",
+  COMPLETED: "已结束",
+  CANCELLED: "已取消",
+  FAILED: "失败",
+  TIMEOUT: "已超时",
+  NODE_FAIL: "节点故障",
+  OUT_OF_MEMORY: "内存超限",
+  PREEMPTED: "已抢占",
+  BOOT_FAIL: "启动失败",
+  AWAITING_ACCOUNTING: "核对终态中",
+  IDENTITY_MISMATCH: "身份异常",
+};
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = $("#toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.hidden = true;
+  }, 2600);
+}
+
+function makeUuid() {
+  if (globalThis.crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+function fmtIsoTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+function isSlurmActive(inst) {
+  return !SLURM_TERMINAL.has(inst?.scheduler?.state);
+}
+
+function slurmStatusLabel(inst) {
+  if (!inst) return "—";
+  if (inst.submission === "submitting") return "提交中";
+  if (inst.submission === "uncertain" && !inst.job_id) return "待核对";
+  const st = inst.scheduler?.state;
+  if (!st) return "等待调度";
+  return SLURM_STATE_ZH[st] || st;
+}
+
+function slurmStatusClass(inst) {
+  const st = inst?.scheduler?.state;
+  if (st === "RUNNING") return "st-running";
+  if (st === "COMPLETED") return "st-done";
+  if (
+    st === "FAILED" ||
+    st === "NODE_FAIL" ||
+    st === "OUT_OF_MEMORY" ||
+    st === "BOOT_FAIL" ||
+    st === "IDENTITY_MISMATCH" ||
+    (inst?.submission === "uncertain" && !inst?.job_id)
+  ) {
+    return "st-failed";
+  }
+  return "st-pending";
+}
 
 // ───────────────────────────────────────────────────────────── GPU & CPU/Mem tile components
 function makeGpuTileDom() {
@@ -514,14 +619,22 @@ class NodeCard {
     this.h = hd;
     this.el.dataset.status = hd.status;
     this.r.title.textContent = hd.name;
+    this.r.title.title = hd.slurm?.name ? `${hd.name} · ${hd.slurm.name}` : hd.name;
 
     const chips = [];
-    if (hd.kind === "local") chips.push("本机");
-    else if (hd.kind === "demo") chips.push("演示");
+    if (hd.kind === "local") chips.push({ text: "本机", cls: "tag-chip" });
+    else if (hd.kind === "demo") chips.push({ text: "演示", cls: "tag-chip" });
+    else if (hd.slurm_instance) chips.push({ text: "Slurm", cls: "tag-chip is-slurm" });
     for (const t of hd.tags || []) {
-      if (chips.length < 3 && !chips.includes(t)) chips.push(t);
+      if (hd.slurm_instance && t.toLowerCase() === "slurm") continue;
+      if (chips.length < 3 && !chips.some((c) => c.text === t)) {
+        chips.push({ text: t, cls: "tag-chip" });
+      }
     }
-    this.r.tags.replaceChildren(...chips.map((t) => h("span", { class: "tag-chip", text: t })));
+    if (hd.slurm?.time_left && hd.slurm.time_left !== "UNLIMITED" && chips.length < 3) {
+      chips.push({ text: `剩 ${hd.slurm.time_left}`, cls: "tag-chip" });
+    }
+    this.r.tags.replaceChildren(...chips.map((c) => h("span", { class: c.cls, text: c.text })));
 
     this.r.reconnect.hidden = hd.status !== "down";
     this.dirty = true;
@@ -735,8 +848,9 @@ function renderTotals() {
 function setView(name) {
   S.view = name;
   $("#view-overview").hidden = name !== "overview";
+  $("#view-cluster").hidden = name !== "cluster";
   $("#view-jobs").hidden = name !== "jobs";
-  for (const btn of document.querySelectorAll(".nav-tab")) {
+  for (const btn of document.querySelectorAll(".topbar .nav-tab")) {
     const active = btn.dataset.view === name;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-selected", String(active));
@@ -746,11 +860,16 @@ function setView(name) {
     const activeJob = all.find((j) => j.status === "running" || j.status === "pending") || all[0];
     if (activeJob) selectJob(activeJob.id);
   }
+  if (name === "cluster") {
+    renderSlurm();
+  }
 }
 
-for (const btn of document.querySelectorAll(".nav-tab")) {
+for (const btn of document.querySelectorAll(".topbar .nav-tab")) {
   btn.addEventListener("click", () => setView(btn.dataset.view));
 }
+
+$("#empty-cluster-btn").addEventListener("click", () => setView("cluster"));
 
 // ───────────────────────────────────────────────────────────── Device Detail Drawer
 function openDetail(name) {
@@ -767,6 +886,8 @@ function closeOverlays() {
   $("#detail-overlay").hidden = true;
   $("#wire-overlay").hidden = true;
   $("#add-overlay").hidden = true;
+  $("#slurm-create-overlay").hidden = true;
+  $("#slurm-config-overlay").hidden = true;
   S.detailNode = null;
 }
 
@@ -774,8 +895,18 @@ $("#detail-close").addEventListener("click", closeOverlays);
 $("#wire-close").addEventListener("click", closeOverlays);
 $("#add-close").addEventListener("click", closeOverlays);
 $("#add-cancel").addEventListener("click", closeOverlays);
+$("#sc-close").addEventListener("click", closeOverlays);
+$("#sc-cancel").addEventListener("click", closeOverlays);
+$("#sconf-close").addEventListener("click", closeOverlays);
+$("#sconf-cancel").addEventListener("click", closeOverlays);
 
-for (const ov of ["#detail-overlay", "#wire-overlay", "#add-overlay"]) {
+for (const ov of [
+  "#detail-overlay",
+  "#wire-overlay",
+  "#add-overlay",
+  "#slurm-create-overlay",
+  "#slurm-config-overlay",
+]) {
   $(ov).addEventListener("click", (e) => {
     if (e.target === $(ov)) closeOverlays();
   });
@@ -817,6 +948,41 @@ $("#d-remove").addEventListener("click", async () => {
     closeOverlays();
   } catch (e) {
     alert(`移除失败：${e.message}`);
+  }
+});
+
+$("#d-slurm-ssh").addEventListener("click", async () => {
+  const card = S.detailNode ? S.nodes.get(S.detailNode) : null;
+  const id = card?.h?.slurm_instance;
+  if (!id) return;
+  try {
+    const info = await api(`/api/slurm/instances/${encodeURIComponent(id)}/connection`);
+    await navigator.clipboard.writeText(info.command);
+    showToast("SSH 命令已复制到剪贴板");
+  } catch (e) {
+    alert(`获取 SSH 命令失败：${e.message}`);
+  }
+});
+
+$("#d-slurm-open").addEventListener("click", () => {
+  const card = S.detailNode ? S.nodes.get(S.detailNode) : null;
+  const id = card?.h?.slurm_instance;
+  closeOverlays();
+  if (id) openSlurmInstance(id);
+});
+
+$("#d-slurm-destroy").addEventListener("click", async () => {
+  const card = S.detailNode ? S.nodes.get(S.detailNode) : null;
+  const id = card?.h?.slurm_instance;
+  if (!id) return;
+  const label = card.h.slurm?.name || card.h.name;
+  if (!confirm(`销毁 Slurm 实例「${label}」将执行 scancel 释放资源并结束其中的计算。确定销毁？`)) return;
+  try {
+    await api(`/api/slurm/instances/${encodeURIComponent(id)}`, { method: "DELETE" });
+    showToast("已请求销毁 Slurm 实例");
+    closeOverlays();
+  } catch (e) {
+    alert(`销毁失败：${e.message}`);
   }
 });
 
@@ -879,10 +1045,14 @@ function renderDetailDrawer() {
   $("#d-sub").textContent = `${statusStr}${hd.status === "up" ? ` · 已运行 ${fmtDurationZh(since)}` : ""} · ${hd.address}`;
 
   const canReconnect = hd.kind !== "demo";
-  const canRemove = hd.kind !== "local" && hd.kind !== "demo";
+  const isSlurm = Boolean(hd.slurm_instance);
+  const canRemove = hd.kind !== "local" && hd.kind !== "demo" && !isSlurm;
   $("#d-reconnect").hidden = !canReconnect;
+  $("#d-slurm-ssh").hidden = !isSlurm;
+  $("#d-slurm-open").hidden = !isSlurm;
+  $("#d-slurm-destroy").hidden = !isSlurm;
   $("#d-remove").hidden = !canRemove;
-  $("#d-actions").hidden = !canReconnect && !canRemove;
+  $("#d-actions").hidden = !canReconnect && !canRemove && !isSlurm;
 
   const ser = detailSeries(card);
   $("#d-legend").replaceChildren(
@@ -1001,6 +1171,15 @@ function renderDetailDrawer() {
   ];
   if (L?.load) specRows.push(["系统负载", L.load.map((x) => fmtNum(x, 2)).join(" / ")]);
   if (m && m.swap_total) specRows.push(["交换分区", `${fmtBytes(m.swap_used)} / ${fmtBytes(m.swap_total)}`]);
+  if (hd.slurm) {
+    specRows.push(["Slurm 实例", hd.slurm.name || hd.name]);
+    specRows.push(["Slurm 作业 / 分区", `#${hd.slurm.job_id || "—"} · ${hd.slurm.partition || "—"}`]);
+    specRows.push([
+      "Slurm 申请规格",
+      `${hd.slurm.cpus ?? "—"} CPU · ${hd.slurm.gpus ?? 0} GPU · ${hd.slurm.memory || "—"}`,
+    ]);
+    specRows.push(["Slurm 剩余时间", hd.slurm.time_left || "—"]);
+  }
   if (hd.tags && hd.tags.length) specRows.push(["标签", hd.tags.join("、")]);
 
   $("#d-specs").replaceChildren(
@@ -1188,7 +1367,9 @@ new ResizeObserver(() => {
 function refreshJumpSelect() {
   const sel = $("#a-jump");
   const cur = sel.value;
-  const names = [...S.nodes.values()].filter((v) => v.h.kind === "ssh").map((v) => v.h.name);
+  const names = [...S.nodes.values()]
+    .filter((v) => v.h.kind === "ssh" && !v.h.slurm_instance)
+    .map((v) => v.h.name);
   if ([...sel.options].slice(1).map((o) => o.value).join("|") === names.join("|")) return;
   sel.replaceChildren(h("option", { value: "", text: "直连" }), ...names.map((n) => h("option", { value: n, text: n })));
   if (names.includes(cur)) sel.value = cur;
@@ -1393,6 +1574,738 @@ $("#log-copy").addEventListener("click", async () => {
   }
 });
 
+// ───────────────────────────────────────────────────────────── Slurm Cluster & Instances View
+function setSlurmSubView(name) {
+  S.slurmSubView = name;
+  $("#slurm-sub-resources").hidden = name !== "resources";
+  $("#slurm-sub-instances").hidden = name !== "instances";
+  for (const btn of document.querySelectorAll("#view-cluster [data-subview]")) {
+    const active = btn.dataset.subview === name;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  if (name === "instances") renderSlurmInstances();
+}
+
+for (const btn of document.querySelectorAll("#view-cluster [data-subview]")) {
+  btn.addEventListener("click", () => setSlurmSubView(btn.dataset.subview));
+}
+
+function openSlurmInstance(id) {
+  S.slurmSelInst = id;
+  S.slurmEditingNote = false;
+  const inst = (S.slurm.instances || []).find((i) => i.id === id);
+  if (inst && !isSlurmActive(inst) && $("#slurm-inst-filter").value === "active") {
+    $("#slurm-inst-filter").value = "all";
+  }
+  setView("cluster");
+  setSlurmSubView("instances");
+}
+
+function renderSlurmPendingBar() {
+  const bar = $("#slurm-pending-bar");
+  const items = (S.slurm.instances || []).filter((inst) => {
+    if (!isSlurmActive(inst)) return false;
+    const mounted = inst.nodepulse_node && S.nodes.has(inst.nodepulse_node);
+    return !mounted;
+  });
+  if (!items.length) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  bar.replaceChildren(
+    h("span", { class: "sp-label", text: "Slurm 实例准备中" }),
+    ...items.map((inst) => {
+      const reason = inst.scheduler?.reason && inst.scheduler.reason !== "None" ? ` (${inst.scheduler.reason})` : "";
+      const stTxt =
+        inst.scheduler?.state === "RUNNING"
+          ? "正在打通 SSH..."
+          : `${slurmStatusLabel(inst)}${reason}`;
+      const chip = h(
+        "button",
+        { class: "sp-chip", type: "button", title: "点击查看 Slurm 实例详情" },
+        h("i", { class: "dot is-connecting" }),
+        h("span", { text: inst.name }),
+        h("small", { text: `${inst.request?.partition || ""} · ${stTxt}` }),
+      );
+      chip.addEventListener("click", () => openSlurmInstance(inst.id));
+      return chip;
+    }),
+  );
+}
+
+function renderSlurm() {
+  const data = S.slurm || {};
+  const configured = Boolean(data.configured);
+  const instances = data.instances || [];
+  const active = instances.filter(isSlurmActive);
+
+  for (const el of [$("#slurm-badge"), $("#slurm-sub-badge")]) {
+    el.textContent = String(active.length);
+    el.hidden = active.length === 0;
+  }
+
+  renderSlurmPendingBar();
+
+  const conn = data.platform?.connection || (configured ? "unknown" : "unconfigured");
+  const pill = $("#slurm-conn-pill");
+  const connText = $("#slurm-conn-text");
+  if (!configured) {
+    pill.className = "cluster-conn";
+    connText.textContent = "尚未配置集群";
+  } else if (conn === "connected") {
+    pill.className = "cluster-conn is-ok";
+    connText.textContent = "登录节点 · 已连接";
+  } else if (conn === "unavailable") {
+    pill.className = "cluster-conn is-bad";
+    connText.textContent = "登录节点 · 连接异常";
+  } else {
+    pill.className = "cluster-conn is-wait";
+    connText.textContent = "登录节点 · 连接中";
+  }
+
+  const cfg = data.config;
+  if (cfg) {
+    const via = cfg.bind_interface ? ` via ${cfg.bind_interface}` : "";
+    $("#slurm-login-meta").textContent = `${cfg.username}@${cfg.host}:${cfg.port}${via}`;
+  } else {
+    $("#slurm-login-meta").textContent = "";
+  }
+  $("#slurm-updated").textContent = data.platform?.updated_at
+    ? `更新于 ${fmtIsoTime(data.platform.updated_at)}`
+    : "";
+
+  $("#btn-slurm-refresh").hidden = !configured;
+  $("#btn-slurm-create").hidden = !configured;
+  $("#slurm-empty").hidden = configured;
+  $("#slurm-workspace").hidden = !configured;
+
+  const quickBtn = $("#btn-slurm-quick-import");
+  if (!configured) {
+    quickBtn.textContent = data.default_import_available
+      ? "一键导入 ResearchCompute 配置"
+      : "从 ResearchCompute 目录导入";
+  }
+
+  const errText = data.platform?.error || data.cluster?.error || "";
+  const errEl = $("#slurm-error");
+  errEl.hidden = !errText;
+  errEl.textContent = errText;
+
+  if (!configured) return;
+
+  const cluster = data.cluster || { nodes: [], partitions: [] };
+  const cnodes = cluster.nodes || [];
+  const parts = cluster.partitions || [];
+  const healthy = cnodes.filter((n) => !n.unavailable);
+  const sum = (list, key) => list.reduce((a, n) => a + (n[key] || 0), 0);
+
+  const runningCnt = active.filter((i) => i.scheduler?.state === "RUNNING").length;
+  const stats = [
+    [`${runningCnt} / ${active.length}`, "运行中 / 活动实例"],
+    [`${Math.round(sum(healthy, "gpu_remaining"))} / ${Math.round(sum(cnodes, "gpu_total"))}`, "GPU 剩余 / 总数"],
+    [`${Math.round(sum(healthy, "cpu_remaining"))} / ${Math.round(sum(cnodes, "cpu_total"))}`, "CPU 剩余 / 总数"],
+    [`${healthy.filter((n) => n.state === "IDLE").length} / ${healthy.length}`, "空闲 / 正常节点"],
+    [`${parts.length}`, "可见分区"],
+  ];
+  $("#slurm-stats").replaceChildren(
+    ...stats.map(([v, k]) =>
+      h("div", { class: "stat-card" }, h("span", { class: "stat-card-v", text: v }), h("span", { class: "stat-card-k", text: k })),
+    ),
+  );
+
+  // Sync datalist partitions for create modal
+  const partNames = [...new Set([...(cfg?.partitions || []), ...parts.map((p) => p.name)])];
+  $("#sc-partitions").replaceChildren(...partNames.map((p) => h("option", { value: p })));
+
+  renderSlurmCluster(cluster);
+  renderSlurmInstances();
+}
+
+function renderSlurmCluster(cluster) {
+  const parts = cluster.partitions || [];
+  const cnodes = cluster.nodes || [];
+  $("#slurm-cluster-time").textContent = cluster.updated_at
+    ? `采集于 ${fmtIsoTime(cluster.updated_at)}`
+    : "等待采集";
+
+  const partSel = $("#slurm-part-filter");
+  const prevPart = partSel.value;
+  partSel.replaceChildren(
+    h("option", { value: "", text: "全部分区" }),
+    ...parts.map((p) => h("option", { value: p.name, text: p.name })),
+  );
+  if (parts.some((p) => p.name === prevPart)) partSel.value = prevPart;
+
+  const pBody = $("#slurm-partition-rows");
+  if (!parts.length) {
+    pBody.replaceChildren(
+      h("tr", { class: "table-empty" }, h("td", { colSpan: 9, text: "等待平台资源查询，或点击右上角「刷新」" })),
+    );
+  } else {
+    pBody.replaceChildren(
+      ...parts.map((p) => {
+        const applyBtn = h("button", { class: "btn btn-ghost btn-xs", type: "button", text: "申请" });
+        applyBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openSlurmCreateModal(p.name, "");
+        });
+        const tr = h(
+          "tr",
+          { class: `is-selectable${partSel.value === p.name ? " is-selected" : ""}` },
+          h("td", { class: "mono-strong", text: p.name }),
+          h("td", { text: (p.gpu_models || []).join(", ") || "—" }),
+          h("td", { text: `${p.healthy_nodes} / ${p.nodes}` }),
+          h("td", { text: String(p.idle_nodes) }),
+          h("td", {
+            class: p.gpu_remaining > 0 ? "num-rem" : "num-none",
+            text: `${Math.round(p.gpu_remaining)} / ${Math.round(p.gpu_total)}`,
+          }),
+          h("td", { text: `${Math.round(p.cpu_remaining)} / ${Math.round(p.cpu_total)}` }),
+          h("td", { text: p.state || "—" }),
+          h("td", { text: p.accounts || "—" }),
+          h("td", {}, applyBtn),
+        );
+        tr.addEventListener("click", () => {
+          partSel.value = partSel.value === p.name ? "" : p.name;
+          renderSlurmCluster(S.slurm.cluster || { nodes: [], partitions: [] });
+        });
+        return tr;
+      }),
+    );
+  }
+
+  renderSlurmNodes(cnodes);
+}
+
+function renderSlurmNodes(allNodes) {
+  const partition = $("#slurm-part-filter").value;
+  const mode = $("#slurm-state-filter").value;
+  const search = $("#slurm-node-search").value.trim().toLowerCase();
+
+  const list = allNodes.filter((n) => {
+    if (partition && !(n.partitions || []).includes(partition)) return false;
+    if (search && !`${n.name} ${n.gpu_model || ""}`.toLowerCase().includes(search)) return false;
+    if (mode === "healthy" && n.unavailable) return false;
+    if (mode === "idle" && n.state !== "IDLE") return false;
+    if (mode === "gpu" && (n.unavailable || !(n.gpu_remaining > 0))) return false;
+    if (mode === "unavailable" && !n.unavailable) return false;
+    return true;
+  });
+
+  list.sort(
+    (a, b) =>
+      (S.slurmSortDesc ? -1 : 1) *
+        ((a.unavailable ? -1 : (a.gpu_remaining ?? -1)) - (b.unavailable ? -1 : (b.gpu_remaining ?? -1))) ||
+      a.name.localeCompare(b.name, undefined, { numeric: true }),
+  );
+
+  $("#slurm-node-count").textContent = `${list.length} / ${allNodes.length}`;
+  const body = $("#slurm-node-rows");
+  if (!list.length) {
+    body.replaceChildren(
+      h("tr", { class: "table-empty" }, h("td", { colSpan: 11, text: "没有符合条件的计算节点" })),
+    );
+    return;
+  }
+
+  body.replaceChildren(
+    ...list.map((n) => {
+      const stCls = n.unavailable ? "st-failed" : n.state === "IDLE" ? "st-running" : "st-pending";
+      const memFree = n.memory_free_mib == null ? "—" : Math.round(n.memory_free_mib / 1024);
+      const memTot = n.memory_total_mib == null ? "—" : Math.round(n.memory_total_mib / 1024);
+      const applyBtn = h("button", { class: "btn btn-ghost btn-xs", type: "button", text: "申请" });
+      applyBtn.addEventListener("click", () => {
+        openSlurmCreateModal(partition || (n.partitions || [])[0] || "", n.name);
+      });
+      return h(
+        "tr",
+        {},
+        h("td", { class: "mono-strong", text: n.name }),
+        h("td", { text: (n.partitions || []).join(", ") }),
+        h("td", { title: n.reason || "" }, h("span", { class: `job-pill ${stCls}`, text: n.state })),
+        h("td", { text: n.gpu_model || "—" }),
+        h("td", { text: `${fmtNum(n.gpu_allocated)} / ${fmtNum(n.gpu_total)}` }),
+        h("td", {
+          class: !n.unavailable && (n.gpu_remaining ?? 0) > 0 ? "num-rem" : "num-none",
+          text: n.unavailable ? "—" : fmtNum(n.gpu_remaining),
+        }),
+        h("td", { text: `${fmtNum(n.cpu_allocated)} / ${fmtNum(n.cpu_total)}` }),
+        h("td", { text: n.unavailable ? "—" : fmtNum(n.cpu_remaining) }),
+        h("td", { text: `${memFree} / ${memTot} GiB` }),
+        h("td", { text: fmtNum(n.cpu_load, 1) }),
+        h("td", {}, applyBtn),
+      );
+    }),
+  );
+}
+
+function renderSlurmInstances() {
+  const all = S.slurm.instances || [];
+  const mode = $("#slurm-inst-filter").value;
+  const visible = all.filter((i) =>
+    mode === "all" ? true : mode === "active" ? isSlurmActive(i) : !isSlurmActive(i),
+  );
+  if (!visible.some((i) => i.id === S.slurmSelInst)) {
+    S.slurmSelInst = visible[0]?.id || null;
+    S.slurmEditingNote = false;
+  }
+
+  const body = $("#slurm-inst-rows");
+  if (!visible.length) {
+    body.replaceChildren(
+      h(
+        "tr",
+        { class: "table-empty" },
+        h("td", { colSpan: 5, text: "暂无符合条件的实例，可点击右上角「申请实例」或切换查看全部记录" }),
+      ),
+    );
+  } else {
+    body.replaceChildren(
+      ...visible.map((inst) => {
+        const req = inst.request || {};
+        const sch = inst.scheduler || {};
+        const live = isSlurmActive(inst);
+        const mounted = Boolean(inst.nodepulse_node && S.nodes.has(inst.nodepulse_node));
+        const tr = h(
+          "tr",
+          { class: `is-selectable${inst.id === S.slurmSelInst ? " is-selected" : ""}` },
+          h(
+            "td",
+            {},
+            h("div", { style: "font-weight:600", text: inst.name }),
+            h("div", { class: "cell-sub", text: inst.job_id ? `#${inst.job_id}` : inst.id.slice(0, 8) }),
+          ),
+          h("td", {}, h("span", { class: `job-pill ${slurmStatusClass(inst)}`, text: slurmStatusLabel(inst) })),
+          h(
+            "td",
+            {},
+            h("div", { text: sch.node || "待分配" }),
+            mounted ? h("div", { class: "cell-sub", style: "color:var(--ok-text)", text: `已接入首页 · ${inst.nodepulse_node}` }) : "",
+          ),
+          h(
+            "td",
+            {},
+            h("div", { text: `${req.cpus || 0} CPU · ${req.gpus || 0} GPU` }),
+            h("div", { class: "cell-sub", text: `${req.memory || "—"} · ${req.partition || "—"}` }),
+          ),
+          h("td", { text: live ? sch.time_left || "—" : "—" }),
+        );
+        tr.addEventListener("click", () => {
+          S.slurmSelInst = inst.id;
+          S.slurmEditingNote = false;
+          renderSlurmInstances();
+        });
+        return tr;
+      }),
+    );
+  }
+
+  if (!S.slurmEditingNote) renderSlurmInstanceDetail();
+}
+
+function renderSlurmInstanceDetail() {
+  const box = $("#slurm-inst-detail");
+  const inst = (S.slurm.instances || []).find((i) => i.id === S.slurmSelInst);
+  if (!inst) {
+    box.replaceChildren(
+      h("h3", { text: "实例详情" }),
+      h("p", { class: "panel-desc", text: "从左侧选择一个 Slurm 实例以查看状态、SSH 连接信息、首页监控联动与备注。" }),
+    );
+    return;
+  }
+
+  const req = inst.request || {};
+  const sch = inst.scheduler || {};
+  const acc = inst.access || {};
+  const live = isSlurmActive(inst);
+  const mounted = Boolean(inst.nodepulse_node && S.nodes.has(inst.nodepulse_node));
+
+  const kids = [
+    h(
+      "div",
+      { class: "id-head" },
+      h(
+        "div",
+        {},
+        h("h3", { text: inst.name }),
+        h("div", {
+          class: "id-sub",
+          text: `作业 #${inst.job_id || "—"} · 分区 ${req.partition || "—"} · ${fmtIsoTime(inst.created_at)}`,
+        }),
+      ),
+      h("span", { class: `job-pill ${slurmStatusClass(inst)}`, text: slurmStatusLabel(inst) }),
+    ),
+    h(
+      "div",
+      { class: "id-grid" },
+      h("div", { class: "id-fact" }, h("span", { text: "计算节点" }), h("b", { text: sch.node || "待分配" })),
+      h("div", { class: "id-fact" }, h("span", { text: "剩余时间" }), h("b", { text: live ? sch.time_left || "—" : "已结束" })),
+      h(
+        "div",
+        { class: "id-fact" },
+        h("span", { text: "SSH 接入" }),
+        h("b", {
+          text: !live
+            ? "已结束"
+            : acc.state === "connected"
+              ? "可连接"
+              : acc.endpoint
+                ? "端点就绪"
+                : acc.state || "等待准备",
+        }),
+      ),
+      h(
+        "div",
+        { class: "id-fact" },
+        h("span", { text: "首页设备同步" }),
+        h("b", {
+          text: mounted
+            ? `已同步 (${inst.nodepulse_node})`
+            : live
+              ? "就绪后自动同步"
+              : "已卸载",
+        }),
+      ),
+    ),
+  ];
+
+  if (inst.destroy_requested_at && live) {
+    kids.push(h("div", { class: "cluster-banner", style: "margin:0", text: "已请求销毁（scancel），等待 Slurm 平台确认终态。" }));
+  }
+  if (inst.error || acc.error) {
+    kids.push(h("div", { class: "cluster-banner", style: "margin:0", text: inst.error || acc.error }));
+  }
+
+  const actions = h("div", { class: "id-actions" });
+  if (mounted) {
+    const viewBtn = h("button", { class: "btn btn-primary btn-sm", type: "button", text: "查看首页实时 GPU →" });
+    viewBtn.addEventListener("click", () => {
+      setView("overview");
+      openDetail(inst.nodepulse_node);
+    });
+    actions.append(viewBtn);
+  }
+  if (live && sch.state === "RUNNING") {
+    const sshBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button", text: "获取 SSH 命令" });
+    sshBtn.addEventListener("click", async () => {
+      try {
+        const info = await api(`/api/slurm/instances/${encodeURIComponent(inst.id)}/connection`);
+        S.slurmConnCache.set(inst.id, info);
+        renderSlurmInstanceDetail();
+      } catch (e) {
+        alert(`获取连接信息失败：${e.message}`);
+      }
+    });
+    actions.append(sshBtn);
+  }
+  const diagBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button", text: "刷新诊断" });
+  diagBtn.addEventListener("click", async () => {
+    diagBtn.disabled = true;
+    try {
+      await api(`/api/slurm/instances/${encodeURIComponent(inst.id)}/diagnose`, { method: "POST" });
+      showToast("实例状态已刷新");
+    } catch (e) {
+      alert(`诊断失败：${e.message}`);
+    } finally {
+      diagBtn.disabled = false;
+    }
+  });
+  actions.append(diagBtn);
+
+  if (live) {
+    const destroyBtn = h("button", { class: "btn btn-danger btn-sm", type: "button", text: "销毁实例" });
+    destroyBtn.addEventListener("click", async () => {
+      if (!confirm(`销毁「${inst.name}」将执行 scancel 释放资源并结束其中的计算。确定销毁？`)) return;
+      try {
+        await api(`/api/slurm/instances/${encodeURIComponent(inst.id)}`, { method: "DELETE" });
+        S.slurmConnCache.delete(inst.id);
+        showToast("已请求销毁实例");
+      } catch (e) {
+        alert(`销毁失败：${e.message}`);
+      }
+    });
+    actions.append(destroyBtn);
+  }
+  kids.push(actions);
+
+  const cachedConn = live ? S.slurmConnCache.get(inst.id) : null;
+  if (cachedConn) {
+    const copyBtn = h("button", { class: "btn btn-ghost btn-xs", type: "button", text: "复制 SSH 命令" });
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(cachedConn.command);
+        showToast("SSH 命令已复制");
+      } catch {
+        // ignore
+      }
+    });
+    kids.push(
+      h(
+        "div",
+        { class: "id-conn-box" },
+        h("div", { class: "section-head" }, h("h3", { text: "独立 SSH 连接信息" }), copyBtn),
+        h("pre", { text: cachedConn.command }),
+        h("div", {
+          class: "form-hint",
+          text: `节点 ${cachedConn.host}:${cachedConn.port} · 用户 ${cachedConn.username} · 指纹 ${cachedConn.fingerprint}`,
+        }),
+      ),
+    );
+  }
+
+  const ta = h("textarea", { placeholder: "记录用途，不影响资源使用" });
+  ta.value = inst.note || "";
+  ta.addEventListener("input", () => {
+    S.slurmEditingNote = true;
+  });
+  const saveNoteBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button", text: "保存备注" });
+  saveNoteBtn.addEventListener("click", async () => {
+    try {
+      await api(`/api/slurm/instances/${encodeURIComponent(inst.id)}/note`, {
+        method: "PATCH",
+        body: JSON.stringify({ note: ta.value }),
+      });
+      S.slurmEditingNote = false;
+      showToast("备注已保存");
+    } catch (e) {
+      alert(`保存备注失败：${e.message}`);
+    }
+  });
+  kids.push(
+    h(
+      "div",
+      { class: "note-box" },
+      h("div", { class: "section-head" }, h("h3", { text: "实例备注" }), saveNoteBtn),
+      ta,
+    ),
+  );
+
+  box.replaceChildren(...kids);
+}
+
+// Cluster filters & sort listeners
+$("#slurm-part-filter").addEventListener("change", () =>
+  renderSlurmCluster(S.slurm.cluster || { nodes: [], partitions: [] }),
+);
+$("#slurm-state-filter").addEventListener("change", () =>
+  renderSlurmNodes(S.slurm.cluster?.nodes || []),
+);
+$("#slurm-node-search").addEventListener("input", () =>
+  renderSlurmNodes(S.slurm.cluster?.nodes || []),
+);
+$("#slurm-sort-gpu").addEventListener("click", () => {
+  S.slurmSortDesc = !S.slurmSortDesc;
+  $("#slurm-sort-gpu").textContent = `GPU 剩余 ${S.slurmSortDesc ? "↓" : "↑"}`;
+  renderSlurmNodes(S.slurm.cluster?.nodes || []);
+});
+$("#slurm-inst-filter").addEventListener("change", () => renderSlurmInstances());
+
+$("#btn-slurm-refresh").addEventListener("click", async () => {
+  const btn = $("#btn-slurm-refresh");
+  btn.disabled = true;
+  btn.textContent = "刷新中...";
+  try {
+    const data = await api("/api/slurm/refresh", { method: "POST" });
+    S.slurm = data;
+    await api("/api/slurm/cluster/refresh", { method: "POST" }).catch(() => {});
+    renderSlurm();
+    showToast("集群与实例状态已刷新");
+  } catch (e) {
+    alert(`刷新失败：${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "↻ 刷新";
+  }
+});
+
+// Create Slurm instance modal
+function openSlurmCreateModal(partition = "", node = "") {
+  closeOverlays();
+  S.slurmRequestId = makeUuid();
+  $("#sc-result").hidden = true;
+  const parts = S.slurm.config?.partitions || [];
+  $("#sc-partition").value = partition || parts[0] || "";
+  $("#sc-node").value = node || "";
+  const ctx = $("#sc-context");
+  if (node) {
+    const info = (S.slurm.cluster?.nodes || []).find((n) => n.name === node);
+    if (info) {
+      ctx.hidden = false;
+      ctx.textContent = `节点 ${info.name}（${info.gpu_model}）：剩余 GPU ${fmtNum(info.gpu_remaining)} / ${fmtNum(info.gpu_total)}，剩余 CPU ${fmtNum(info.cpu_remaining)} / ${fmtNum(info.cpu_total)}`;
+    } else {
+      ctx.hidden = true;
+    }
+  } else {
+    ctx.hidden = true;
+  }
+  $("#slurm-create-overlay").hidden = false;
+  $("#sc-name").focus();
+}
+
+$("#btn-slurm-create").addEventListener("click", () => openSlurmCreateModal());
+
+for (const b of document.querySelectorAll("#sc-form [data-wt]")) {
+  b.addEventListener("click", () => {
+    $("#sc-walltime").value = b.dataset.wt;
+  });
+}
+
+$("#sc-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = $("#sc-result");
+  const btn = $("#sc-submit");
+  res.hidden = true;
+  btn.disabled = true;
+  btn.textContent = "提交中...";
+  try {
+    const body = {
+      name: $("#sc-name").value.trim(),
+      partition: $("#sc-partition").value.trim(),
+      node: $("#sc-node").value.trim() || null,
+      gpus: Number($("#sc-gpus").value),
+      cpus: Number($("#sc-cpus").value),
+      memory: $("#sc-memory").value.trim(),
+      walltime: $("#sc-walltime").value.trim(),
+    };
+    const item = await api("/api/slurm/instances", {
+      method: "POST",
+      headers: { "idempotency-key": S.slurmRequestId || makeUuid() },
+      body: JSON.stringify(body),
+    });
+    S.slurmRequestId = null;
+    closeOverlays();
+    $("#sc-form").reset();
+    $("#sc-gpus").value = "1";
+    $("#sc-cpus").value = "8";
+    $("#sc-memory").value = "32G";
+    $("#sc-walltime").value = "04:00:00";
+    openSlurmInstance(item.id);
+    showToast(item.job_id ? `实例已提交（作业 #${item.job_id}）` : "申请已记录，正在核对结果");
+  } catch (ex) {
+    res.hidden = false;
+    res.replaceChildren(h("span", { class: "err", text: ex.message }));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "提交申请";
+  }
+});
+
+// Slurm config & import modal
+function openSlurmConfigModal() {
+  closeOverlays();
+  $("#sconf-result").hidden = true;
+  const cfg = S.slurm.config;
+  $("#sconf-import-path").value = S.slurm.default_import_path || "/Users/apple/Documents/ResearchCompute";
+  if (cfg) {
+    $("#sf-host").value = cfg.host || "";
+    $("#sf-port").value = String(cfg.port || 22);
+    $("#sf-user").value = cfg.username || "";
+    $("#sf-iface").value = cfg.bind_interface || "";
+    $("#sf-key").value = cfg.private_key || "secrets/identity";
+    $("#sf-pass").value = cfg.passphrase_file || "";
+    $("#sf-kh").value = cfg.known_hosts || "known_hosts";
+    $("#sf-poll").value = String(cfg.poll_seconds || 20);
+    $("#sf-sbin").value = cfg.slurm_bin || "";
+    $("#sf-root").value = cfg.remote_root || "";
+    $("#sf-parts").value = (cfg.partitions || []).join(", ");
+  }
+  $("#slurm-config-overlay").hidden = false;
+}
+
+$("#btn-slurm-config").addEventListener("click", openSlurmConfigModal);
+$("#btn-slurm-manual-config").addEventListener("click", openSlurmConfigModal);
+
+async function doSlurmImport(sourcePath, includeHistory) {
+  const res = $("#sconf-result");
+  try {
+    const out = await api("/api/slurm/import", {
+      method: "POST",
+      body: JSON.stringify({ source: sourcePath, include_history: includeHistory }),
+    });
+    if (out.overview) {
+      S.slurm = out.overview;
+      renderSlurm();
+    }
+    closeOverlays();
+    showToast(`已导入 Slurm 配置（历史实例 ${out.instances_imported || 0} 条）`);
+  } catch (ex) {
+    if (!$("#slurm-config-overlay").hidden) {
+      res.hidden = false;
+      res.replaceChildren(h("span", { class: "err", text: ex.message }));
+    } else {
+      alert(`导入失败：${ex.message}`);
+    }
+  }
+}
+
+$("#btn-slurm-quick-import").addEventListener("click", async () => {
+  if (S.slurm.default_import_available) {
+    const btn = $("#btn-slurm-quick-import");
+    btn.disabled = true;
+    btn.textContent = "导入并连接中...";
+    try {
+      await doSlurmImport(S.slurm.default_import_path || "", true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "一键导入 ResearchCompute 配置";
+    }
+  } else {
+    openSlurmConfigModal();
+  }
+});
+
+$("#sconf-import-go").addEventListener("click", async () => {
+  const btn = $("#sconf-import-go");
+  btn.disabled = true;
+  btn.textContent = "导入中...";
+  try {
+    await doSlurmImport($("#sconf-import-path").value.trim(), $("#sconf-import-hist").checked);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "导入";
+  }
+});
+
+$("#sconf-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = $("#sconf-result");
+  const btn = $("#sconf-save");
+  res.hidden = true;
+  btn.disabled = true;
+  btn.textContent = "保存中...";
+  try {
+    const data = await api("/api/slurm/config", {
+      method: "PUT",
+      body: JSON.stringify({
+        host: $("#sf-host").value.trim(),
+        port: Number($("#sf-port").value) || 22,
+        username: $("#sf-user").value.trim(),
+        bind_interface: $("#sf-iface").value.trim(),
+        private_key: $("#sf-key").value.trim(),
+        passphrase_file: $("#sf-pass").value.trim(),
+        known_hosts: $("#sf-kh").value.trim() || "known_hosts",
+        poll_seconds: Number($("#sf-poll").value) || 20,
+        slurm_bin: $("#sf-sbin").value.trim(),
+        remote_root: $("#sf-root").value.trim(),
+        partitions: $("#sf-parts").value.trim(),
+      }),
+    });
+    S.slurm = data;
+    renderSlurm();
+    closeOverlays();
+    showToast("Slurm 集群配置已保存");
+  } catch (ex) {
+    res.hidden = false;
+    res.replaceChildren(h("span", { class: "err", text: ex.message }));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "保存并连接";
+  }
+});
+
 // ───────────────────────────────────────────────────────────── Wire drawer
 function addWire(entries) {
   const ol = $("#wire");
@@ -1465,6 +2378,10 @@ function handle(m) {
       S.jobs.clear();
       m.jobs.forEach((j) => S.jobs.set(j.id, j));
       renderJobs();
+      if (m.slurm) {
+        S.slurm = m.slurm;
+        renderSlurm();
+      }
       $("#wire").replaceChildren();
       addWire(m.wire);
       renderTotals();
@@ -1472,6 +2389,7 @@ function handle(m) {
     }
     case "node":
       upsertNode(m.node);
+      renderSlurmPendingBar();
       renderTotals();
       break;
     case "snap": {
@@ -1488,11 +2406,16 @@ function handle(m) {
       if (S.detailNode === m.node) closeOverlays();
       refreshJumpSelect();
       renderEmptyHint();
+      renderSlurmPendingBar();
       renderTotals();
       break;
     }
     case "job":
       upsertJob(m.job);
+      break;
+    case "slurm":
+      S.slurm = m.data;
+      renderSlurm();
       break;
     case "wire":
       addWire(m.entries);

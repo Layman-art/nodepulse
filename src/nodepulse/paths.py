@@ -63,3 +63,39 @@ def jobs_db() -> Path:
 
 def token_file() -> Path:
     return home() / "token"
+
+
+def slurm_dir() -> Path:
+    p = home() / "slurm"
+    p.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if p.stat().st_mode & 0o077:
+        p.chmod(0o700)
+    return p
+
+
+def slurm_config() -> Path:
+    return slurm_dir() / "platform.toml"
+
+
+def slurm_db() -> Path:
+    return slurm_dir() / "instances.db"
+
+
+def slurm_secrets_dir() -> Path:
+    p = slurm_dir() / "secrets"
+    p.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if p.stat().st_mode & 0o077:
+        p.chmod(0o700)
+    return p
+
+
+def slurm_known_hosts() -> Path:
+    return slurm_dir() / "known_hosts"
+
+
+def slurm_ssh_config() -> Path:
+    return slurm_dir() / "ssh_config"
+
+
+def slurm_instance_known_hosts() -> Path:
+    return slurm_dir() / "instance_known_hosts"
